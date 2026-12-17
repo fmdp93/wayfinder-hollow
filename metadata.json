@@ -1,0 +1,6 @@
+{
+  "name": "Wayfinder Hollow",
+  "description": "A third-person 3D exploration and platforming game built with Three.js featuring WASD movement, spacebar jumping, articulated character animation, and sunlit ancient ruins.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

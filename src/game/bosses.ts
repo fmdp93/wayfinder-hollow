@@ -9,7 +9,7 @@ import {
   getTowerRooftopY,
   isTowerSquare,
 } from './terrain';
-import { ActiveBossHud, BossType } from './types';
+import { ActiveBossHud, BossType, DifficultyLevel } from './types';
 
 export interface ActiveBossEntity {
   type: BossType;
@@ -38,6 +38,10 @@ export interface ActiveBossEntity {
   aiPhase: 'chase' | 'telegraph' | 'execute' | 'recover';
   aiTimer: number;
   subTick: number;
+  executeDuration: number;
+  bulletTimer: number;
+  ambientTimer: number;
+  spiralAngle: number;
   chargeDir: THREE.Vector3;
   leapStartY: number;
   chillTimer: number;
@@ -55,7 +59,7 @@ interface BossProjectile {
   velocity: THREE.Vector3;
   gravity: number;
   radius: number;
-  damage: number;
+  patternBonusPct: number;
   life: number;
   explodeRadius: number;
 }
@@ -67,7 +71,7 @@ interface BossShockwave {
   radius: number;
   maxRadius: number;
   expandSpeed: number;
-  damage: number;
+  patternBonusPct: number;
   hitPlayer: boolean;
 }
 
@@ -81,8 +85,31 @@ interface BossHazardZone {
   eruptTimer: number;
   erupted: boolean;
   hitPlayer: boolean;
-  damage: number;
+  patternBonusPct: number;
 }
+
+export function getBossDifficultyBaseDamagePct(difficulty: DifficultyLevel): number {
+  switch (difficulty) {
+    case 'easy':
+      return 0.10;
+    case 'hard':
+      return 0.35;
+    case 'nightmare':
+      return 0.50;
+    default:
+      return 0.25;
+  }
+}
+
+const PATTERN_BONUS_PCT = {
+  spiralBullet: 0.0,
+  aimedVolley: 0.04,
+  contact: 0.05,
+  chargeAssault: 0.06,
+  groundEruption: 0.10,
+  shockwave: 0.12,
+  heavyArtillery: 0.15,
+} as const;
 
 const BOSS_CONFIG: Record<
   BossType,
@@ -101,7 +128,7 @@ const BOSS_CONFIG: Record<
     title: 'Sovereign of Grassland',
     maxHp: 560,
     baseDamage: 22,
-    speed: 4.5,
+    speed: 5.2,
     hitRadius: 1.35,
     skills: [
       'Antler Charge',
@@ -116,7 +143,7 @@ const BOSS_CONFIG: Record<
     title: 'Elder Warden of Deep Forest',
     maxHp: 680,
     baseDamage: 24,
-    speed: 3.1,
+    speed: 3.8,
     hitRadius: 1.55,
     skills: [
       'Root Eruption',
@@ -131,7 +158,7 @@ const BOSS_CONFIG: Record<
     title: 'Colossus of Desert',
     maxHp: 760,
     baseDamage: 27,
-    speed: 3.3,
+    speed: 4.0,
     hitRadius: 1.6,
     skills: [
       'Boulder Toss',
@@ -194,16 +221,18 @@ export class BossManager {
 
   public getActiveBossHud(): ActiveBossHud | null {
     if (!this.activeBoss) return null;
+    const isEnraged = this.activeBoss.hp <= this.activeBoss.maxHp * 0.5;
+    const baseLabel =
+      this.activeBoss.aiPhase === 'chase'
+        ? 'Pursuing'
+        : this.activeBoss.currentSkill;
     return {
       bossType: this.activeBoss.type,
       name: this.activeBoss.name,
       title: this.activeBoss.title,
       hp: Math.ceil(this.activeBoss.hp),
       maxHp: this.activeBoss.maxHp,
-      currentSkill:
-        this.activeBoss.aiPhase === 'chase'
-          ? 'Pursuing'
-          : this.activeBoss.currentSkill,
+      currentSkill: isEnraged ? `Enraged · ${baseLabel}` : baseLabel,
     };
   }
 
@@ -492,12 +521,10 @@ export class BossManager {
     const maxAllowedHp = Math.max(minHp, Math.round(estimatedDps * 300));
     const maxHp = Math.max(minHp, Math.min(maxAllowedHp, Math.round(estimatedDps * targetSeconds)));
 
-    // Prevent bosses from ever 1-hitting the character (cap strongest 1.15x skill hit <= 34% maxHp)
-    const rawDamage = Math.round(
-      cfg.baseDamage * (1 + (playerLevel - 1) * 0.14) * Math.min(1.5, Math.max(0.7, difficultyMult)),
-    );
-    const maxSafeBaseDamage = Math.max(8, Math.floor((playerMaxHp * 0.34) / 1.15));
-    const baseDamage = Math.max(8, Math.min(rawDamage, maxSafeBaseDamage));
+    // Boss hit damage is percentage-based dynamically in update() via difficulty + pattern bonus
+    const fallbackBasePct =
+      difficultyMult < 0.9 ? 0.10 : difficultyMult > 1.7 ? 0.50 : difficultyMult > 1.2 ? 0.35 : 0.25;
+    const baseDamage = Math.max(1, Math.round(playerMaxHp * fallbackBasePct));
 
     this.activeBoss = {
       type: bossType,
@@ -523,8 +550,12 @@ export class BossManager {
       skillIndex: 0,
       currentSkill: cfg.skills[0],
       aiPhase: 'chase',
-      aiTimer: 2.0,
+      aiTimer: 1.15,
       subTick: 0,
+      executeDuration: 1.0,
+      bulletTimer: 0,
+      ambientTimer: 0.65,
+      spiralAngle: 0,
       chargeDir: new THREE.Vector3(0, 0, 1),
       leapStartY: gy,
       chillTimer: 0,
@@ -578,10 +609,15 @@ export class BossManager {
     velocity: THREE.Vector3,
     colorHex: number,
     radius: number,
-    damage: number,
+    patternBonusPct: number,
     gravity = 0,
     explodeRadius = 0,
   ): void {
+    while (this.projectiles.length >= 420) {
+      const oldest = this.projectiles.shift();
+      if (oldest) this.retireProjectile(oldest);
+    }
+
     let p = this.projectilePool.pop();
     if (!p) {
       const mat = new THREE.MeshBasicMaterial({ color: colorHex });
@@ -593,8 +629,8 @@ export class BossManager {
         velocity: new THREE.Vector3(),
         gravity,
         radius,
-        damage,
-        life: 4.0,
+        patternBonusPct,
+        life: 5.5,
         explodeRadius,
       };
     }
@@ -607,8 +643,8 @@ export class BossManager {
     p.velocity.copy(velocity);
     p.gravity = gravity;
     p.radius = radius;
-    p.damage = damage;
-    p.life = 4.0;
+    p.patternBonusPct = patternBonusPct;
+    p.life = 5.5;
     p.explodeRadius = explodeRadius;
     this.projectiles.push(p);
   }
@@ -618,7 +654,7 @@ export class BossManager {
     colorHex: number,
     maxRadius: number,
     expandSpeed: number,
-    damage: number,
+    patternBonusPct: number,
   ): void {
     let s = this.shockwavePool.pop();
     if (!s) {
@@ -638,7 +674,7 @@ export class BossManager {
         radius: 0.8,
         maxRadius,
         expandSpeed,
-        damage,
+        patternBonusPct,
         hitPlayer: false,
       };
     }
@@ -653,7 +689,7 @@ export class BossManager {
     s.radius = 0.8;
     s.maxRadius = maxRadius;
     s.expandSpeed = expandSpeed;
-    s.damage = damage;
+    s.patternBonusPct = patternBonusPct;
     s.hitPlayer = false;
     this.shockwaves.push(s);
   }
@@ -663,7 +699,7 @@ export class BossManager {
     colorHex: number,
     radius: number,
     delay: number,
-    damage: number,
+    patternBonusPct: number,
   ): void {
     let h = this.hazardPool.pop();
     if (!h) {
@@ -688,7 +724,7 @@ export class BossManager {
         eruptTimer: 0.65,
         erupted: false,
         hitPlayer: false,
-        damage,
+        patternBonusPct,
       };
     }
 
@@ -708,8 +744,48 @@ export class BossManager {
     h.eruptTimer = 0.65;
     h.erupted = false;
     h.hitPlayer = false;
-    h.damage = damage;
+    h.patternBonusPct = patternBonusPct;
     this.hazards.push(h);
+  }
+
+  private emitRadialRing(
+    origin: THREE.Vector3,
+    count: number,
+    speed: number,
+    angleOffset: number,
+    colorHex: number,
+    radius: number,
+    patternBonusPct: number,
+    heightOffset = 1.15,
+  ): void {
+    _bossShotOrigin.set(origin.x, origin.y + heightOffset, origin.z);
+    for (let k = 0; k < count; k++) {
+      const a = angleOffset + (k / count) * Math.PI * 2;
+      _bossShotDir.set(Math.sin(a), 0, Math.cos(a)).multiplyScalar(speed);
+      this.spawnProjectile(_bossShotOrigin, _bossShotDir, colorHex, radius, patternBonusPct);
+    }
+  }
+
+  private emitAimedFan(
+    origin: THREE.Vector3,
+    targetPos: THREE.Vector3,
+    count: number,
+    stepAngle: number,
+    speed: number,
+    colorHex: number,
+    radius: number,
+    patternBonusPct: number,
+    heightOffset = 1.15,
+  ): void {
+    const baseYaw = Math.atan2(targetPos.x - origin.x, targetPos.z - origin.z);
+    _bossShotOrigin.set(origin.x, origin.y + heightOffset, origin.z);
+    for (let k = 0; k < count; k++) {
+      const offset = (k - (count - 1) / 2) * stepAngle;
+      _bossShotDir
+        .set(Math.sin(baseYaw + offset), 0, Math.cos(baseYaw + offset))
+        .multiplyScalar(speed);
+      this.spawnProjectile(_bossShotOrigin, _bossShotDir, colorHex, radius, patternBonusPct);
+    }
   }
 
   private executeBossSkillStart(
@@ -723,122 +799,485 @@ export class BossManager {
     if (_bossToPlayer.lengthSq() > 0.001) _bossToPlayer.normalize();
     else _bossToPlayer.set(0, 0, 1);
 
+    const enraged = boss.hp <= boss.maxHp * 0.5;
     const skill = boss.currentSkill;
-    const skillColor =
+    const primaryColor =
       boss.type === 'deer'
         ? 0xfbbf24
         : boss.type === 'tree'
           ? 0x4ade80
           : 0x38bdf8;
+    const secondaryColor =
+      boss.type === 'deer'
+        ? 0xf97316
+        : boss.type === 'tree'
+          ? 0xf43f5e
+          : 0xe0f2fe;
+
+    boss.subTick = 0;
+    boss.bulletTimer = 0;
+    boss.spiralAngle = Math.atan2(_bossToPlayer.x, _bossToPlayer.z);
 
     if (skill === 'Antler Charge' || skill === 'Granite Rush') {
       boss.chargeDir.copy(_bossToPlayer);
-      boss.aiTimer = 0.85;
-    } else if (skill === 'Hoof Shockwave' || skill === 'Seismic Fist Slam') {
-      this.spawnShockwave(origin, skillColor, 7.2, 8.5, boss.baseDamage);
-      boss.aiTimer = 0.75;
-    } else if (skill === 'Gale Antler Volley' || skill === 'Thorn Volley') {
-      const count = skill === 'Thorn Volley' ? 6 : 5;
-      const baseYaw = Math.atan2(_bossToPlayer.x, _bossToPlayer.z);
-      _bossShotOrigin.set(origin.x, origin.y + 1.4, origin.z);
-      for (let k = 0; k < count; k++) {
-        const offset = (k - (count - 1) / 2) * 0.22;
-        _bossShotDir
-          .set(Math.sin(baseYaw + offset), 0, Math.cos(baseYaw + offset))
-          .multiplyScalar(13.5);
-        this.spawnProjectile(
-          _bossShotOrigin,
-          _bossShotDir,
-          skillColor,
-          0.34,
-          Math.round(boss.baseDamage * 0.8),
-        );
-      }
-      boss.aiTimer = 0.75;
+      boss.executeDuration = skill === 'Antler Charge' ? 1.15 : 1.3;
+      boss.aiTimer = boss.executeDuration;
+      this.emitRadialRing(
+        origin,
+        enraged ? 14 : 10,
+        12.5,
+        boss.spiralAngle,
+        secondaryColor,
+        0.34,
+        PATTERN_BONUS_PCT.chargeAssault,
+      );
+    } else if (skill === 'Hoof Shockwave' || skill === 'Canopy Quake') {
+      boss.executeDuration = 1.65;
+      boss.aiTimer = boss.executeDuration;
+      boss.subTick = 1;
+      this.spawnShockwave(origin, primaryColor, 16.0, 12.0, PATTERN_BONUS_PCT.shockwave);
+      this.emitRadialRing(
+        origin,
+        enraged ? 20 : 14,
+        13.0,
+        boss.spiralAngle,
+        secondaryColor,
+        0.34,
+        PATTERN_BONUS_PCT.spiralBullet,
+      );
+    } else if (skill === 'Gale Antler Volley') {
+      boss.executeDuration = 1.55;
+      boss.aiTimer = boss.executeDuration;
+      boss.bulletTimer = 0.01;
     } else if (skill === 'Stag Leap Slam') {
       boss.chargeDir.copy(_bossToPlayer);
       boss.leapStartY = origin.y;
-      boss.aiTimer = 0.9;
-    } else if (skill === "Nature's Whirl" || skill === 'Crystal Shard Nova') {
-      _bossShotOrigin.set(origin.x, origin.y + 1.45, origin.z);
-      for (let k = 0; k < 8; k++) {
-        const a = (k / 8) * Math.PI * 2;
-        _bossShotDir.set(Math.sin(a), 0, Math.cos(a)).multiplyScalar(11.5);
-        this.spawnProjectile(
-          _bossShotOrigin,
-          _bossShotDir,
-          skillColor,
-          0.38,
-          Math.round(boss.baseDamage * 0.85),
-        );
+      boss.executeDuration = 1.0;
+      boss.aiTimer = boss.executeDuration;
+      this.emitAimedFan(
+        origin,
+        playerPos,
+        enraged ? 7 : 5,
+        0.18,
+        14.5,
+        secondaryColor,
+        0.34,
+        PATTERN_BONUS_PCT.aimedVolley,
+      );
+    } else if (
+      skill === "Nature's Whirl" ||
+      skill === 'Thorn Volley' ||
+      skill === 'Crystal Shard Nova' ||
+      skill === 'Seismic Fist Slam'
+    ) {
+      boss.executeDuration = 2.15;
+      boss.aiTimer = boss.executeDuration;
+      boss.bulletTimer = 0.01;
+      if (skill === 'Seismic Fist Slam') {
+        this.spawnShockwave(origin, primaryColor, 18.0, 12.5, PATTERN_BONUS_PCT.shockwave);
       }
-      boss.aiTimer = 0.8;
     } else if (skill === 'Root Eruption' || skill === 'Quake Eruption') {
-      const count = skill === 'Root Eruption' ? 4 : 3;
-      for (let k = 0; k < count; k++) {
-        const angle = (k / count) * Math.PI * 2;
-        const hx = playerPos.x + (k === 0 ? 0 : Math.cos(angle) * 2.6);
-        const hz = playerPos.z + (k === 0 ? 0 : Math.sin(angle) * 2.6);
+      boss.executeDuration = 1.85;
+      boss.aiTimer = boss.executeDuration;
+      boss.bulletTimer = 0.01;
+      const spikeCount = enraged ? 6 : 4;
+      for (let k = 0; k < spikeCount; k++) {
+        const angle = (k / spikeCount) * Math.PI * 2;
+        const hx = playerPos.x + (k === 0 ? 0 : Math.cos(angle) * 2.8);
+        const hz = playerPos.z + (k === 0 ? 0 : Math.sin(angle) * 2.8);
         _bossHazardPos.set(hx, origin.y, hz);
         this.spawnHazard(
           _bossHazardPos,
-          skillColor,
-          1.45,
-          0.95 + k * 0.18,
-          boss.baseDamage,
+          secondaryColor,
+          1.55,
+          0.75 + k * 0.14,
+          PATTERN_BONUS_PCT.groundEruption,
         );
       }
-      boss.aiTimer = 0.9;
     } else if (skill === 'Timber Sweep') {
-      const distXZ = Math.hypot(dx, dz);
-      if (distXZ < 4.2) {
-        this.spawnShockwave(origin, 0x22c55e, 4.4, 12.0, Math.round(boss.baseDamage * 1.1));
-      } else {
-        this.spawnShockwave(origin, 0x22c55e, 4.6, 11.0, boss.baseDamage);
+      boss.executeDuration = 1.6;
+      boss.aiTimer = boss.executeDuration;
+      boss.bulletTimer = 0.01;
+      this.spawnShockwave(origin, primaryColor, 14.0, 12.0, PATTERN_BONUS_PCT.shockwave);
+    } else if (skill === 'Spore Mortar' || skill === 'Boulder Toss') {
+      boss.executeDuration = 1.45;
+      boss.aiTimer = boss.executeDuration;
+      boss.bulletTimer = 0.01;
+    }
+  }
+
+  private executeBossSkillTick(
+    boss: ActiveBossEntity,
+    dt: number,
+    playerPos: THREE.Vector3,
+  ): void {
+    const origin = boss.group.position;
+    const enraged = boss.hp <= boss.maxHp * 0.5;
+    const skill = boss.currentSkill;
+    const primaryColor =
+      boss.type === 'deer'
+        ? 0xfbbf24
+        : boss.type === 'tree'
+          ? 0x4ade80
+          : 0x38bdf8;
+    const secondaryColor =
+      boss.type === 'deer'
+        ? 0xf97316
+        : boss.type === 'tree'
+          ? 0xf43f5e
+          : 0xe0f2fe;
+
+    boss.bulletTimer -= dt;
+
+    if (skill === 'Antler Charge') {
+      const chargeSpeed = enraged ? 18.5 : 16.0;
+      boss.velocity.x = boss.chargeDir.x * chargeSpeed;
+      boss.velocity.z = boss.chargeDir.z * chargeSpeed;
+      if (boss.bulletTimer <= 0) {
+        boss.bulletTimer = enraged ? 0.14 : 0.18;
+        const chargeYaw = Math.atan2(boss.chargeDir.x, boss.chargeDir.z);
+        _bossShotOrigin.set(origin.x, origin.y + 1.15, origin.z);
+        for (const side of [-1, 1]) {
+          for (const spd of [11.5, 16.0]) {
+            const a = chargeYaw + side * 1.15;
+            _bossShotDir.set(Math.sin(a), 0, Math.cos(a)).multiplyScalar(spd);
+            this.spawnProjectile(
+              _bossShotOrigin,
+              _bossShotDir,
+              primaryColor,
+              0.34,
+              PATTERN_BONUS_PCT.chargeAssault,
+            );
+          }
+        }
       }
-      boss.aiTimer = 0.7;
-    } else if (skill === 'Spore Mortar') {
-      _bossShotOrigin.set(origin.x, origin.y + 2.6, origin.z);
-      for (let k = 0; k < 3; k++) {
-        const spreadX = playerPos.x + (k - 1) * 2.2 - origin.x;
-        const spreadZ = playerPos.z + (k % 2 === 0 ? 0 : 1.8) - origin.z;
-        const flightTime = 1.05;
-        _bossShotDir.set(spreadX / flightTime, 9.5, spreadZ / flightTime);
-        this.spawnProjectile(
-          _bossShotOrigin,
-          _bossShotDir,
-          0xef4444,
-          0.45,
-          boss.baseDamage,
-          18.0,
-          2.1,
+      if (boss.aiTimer <= 0.04 && boss.subTick === 0) {
+        boss.subTick = 1;
+        this.spawnShockwave(origin, primaryColor, 14.0, 12.0, PATTERN_BONUS_PCT.shockwave);
+        this.emitRadialRing(
+          origin,
+          enraged ? 16 : 12,
+          13.5,
+          boss.spiralAngle,
+          secondaryColor,
+          0.36,
+          PATTERN_BONUS_PCT.chargeAssault,
         );
       }
-      boss.aiTimer = 0.85;
-    } else if (skill === 'Canopy Quake') {
-      boss.subTick = 1;
-      this.spawnShockwave(origin, 0x4ade80, 6.2, 8.0, boss.baseDamage);
-      boss.aiTimer = 0.95;
+    } else if (skill === 'Granite Rush') {
+      const rushSpeed = enraged ? 15.0 : 13.0;
+      boss.velocity.x = boss.chargeDir.x * rushSpeed;
+      boss.velocity.z = boss.chargeDir.z * rushSpeed;
+      if (boss.bulletTimer <= 0) {
+        boss.bulletTimer = enraged ? 0.22 : 0.28;
+        boss.spiralAngle += 0.25;
+        this.emitRadialRing(
+          origin,
+          enraged ? 14 : 10,
+          12.0,
+          boss.spiralAngle,
+          boss.subTick % 2 === 0 ? primaryColor : secondaryColor,
+          0.36,
+          PATTERN_BONUS_PCT.chargeAssault,
+        );
+        boss.subTick++;
+      }
+    } else if (skill === 'Hoof Shockwave' || skill === 'Canopy Quake') {
+      boss.velocity.multiplyScalar(Math.exp(-6 * dt));
+      const elapsedExec = boss.executeDuration - boss.aiTimer;
+      if (boss.subTick === 1 && elapsedExec >= 0.52) {
+        boss.subTick = 2;
+        this.spawnShockwave(origin, secondaryColor, 22.0, 13.5, PATTERN_BONUS_PCT.shockwave);
+        this.emitRadialRing(
+          origin,
+          enraged ? 22 : 16,
+          14.0,
+          boss.spiralAngle + Math.PI / (enraged ? 22 : 16),
+          primaryColor,
+          0.35,
+          PATTERN_BONUS_PCT.spiralBullet,
+        );
+      } else if (boss.subTick === 2 && elapsedExec >= 1.08) {
+        boss.subTick = 3;
+        this.spawnShockwave(origin, primaryColor, 29.0, 15.0, PATTERN_BONUS_PCT.shockwave);
+        this.emitRadialRing(
+          origin,
+          enraged ? 24 : 18,
+          11.0,
+          boss.spiralAngle,
+          secondaryColor,
+          0.38,
+          PATTERN_BONUS_PCT.spiralBullet,
+        );
+      }
+    } else if (skill === 'Gale Antler Volley') {
+      boss.velocity.multiplyScalar(Math.exp(-5 * dt));
+      if (boss.bulletTimer <= 0) {
+        boss.bulletTimer = enraged ? 0.21 : 0.27;
+        const evenWave = boss.subTick % 2 === 0;
+        const count = enraged ? (evenWave ? 9 : 8) : evenWave ? 7 : 6;
+        const speed = evenWave ? 17.5 : 13.5;
+        this.emitAimedFan(
+          origin,
+          playerPos,
+          count,
+          0.16,
+          speed,
+          evenWave ? primaryColor : secondaryColor,
+          0.34,
+          PATTERN_BONUS_PCT.aimedVolley,
+        );
+        boss.subTick++;
+      }
+    } else if (skill === 'Stag Leap Slam') {
+      const progress = 1 - Math.max(0, boss.aiTimer / Math.max(0.1, boss.executeDuration));
+      boss.velocity.x = boss.chargeDir.x * 12.0;
+      boss.velocity.z = boss.chargeDir.z * 12.0;
+      boss.visualRoot.position.y = Math.sin(progress * Math.PI) * 4.2;
+      if (boss.aiTimer <= 0.04 && boss.subTick === 0) {
+        boss.subTick = 1;
+        this.spawnShockwave(origin, primaryColor, 17.0, 13.5, PATTERN_BONUS_PCT.heavyArtillery);
+        this.emitRadialRing(
+          origin,
+          enraged ? 24 : 18,
+          13.5,
+          0,
+          primaryColor,
+          0.36,
+          PATTERN_BONUS_PCT.spiralBullet,
+        );
+        this.emitRadialRing(
+          origin,
+          enraged ? 16 : 12,
+          9.5,
+          0.2,
+          secondaryColor,
+          0.34,
+          PATTERN_BONUS_PCT.spiralBullet,
+        );
+      }
+    } else if (skill === "Nature's Whirl") {
+      boss.velocity.multiplyScalar(Math.exp(-6 * dt));
+      if (boss.bulletTimer <= 0) {
+        boss.bulletTimer = enraged ? 0.095 : 0.125;
+        const arms = enraged ? 6 : 4;
+        boss.spiralAngle += 0.24;
+        this.emitRadialRing(
+          origin,
+          arms,
+          13.5,
+          boss.spiralAngle,
+          primaryColor,
+          0.34,
+          PATTERN_BONUS_PCT.spiralBullet,
+        );
+        if (boss.subTick % 4 === 0) {
+          this.emitRadialRing(
+            origin,
+            enraged ? 14 : 10,
+            10.0,
+            -boss.spiralAngle,
+            secondaryColor,
+            0.36,
+            PATTERN_BONUS_PCT.spiralBullet,
+          );
+        }
+        boss.subTick++;
+      }
+    } else if (skill === 'Thorn Volley') {
+      boss.velocity.multiplyScalar(Math.exp(-6 * dt));
+      if (boss.bulletTimer <= 0) {
+        boss.bulletTimer = enraged ? 0.11 : 0.145;
+        const arms = enraged ? 5 : 4;
+        boss.spiralAngle += 0.22;
+        this.emitRadialRing(
+          origin,
+          arms,
+          14.0,
+          boss.spiralAngle,
+          primaryColor,
+          0.32,
+          PATTERN_BONUS_PCT.spiralBullet,
+        );
+        this.emitRadialRing(
+          origin,
+          arms,
+          11.2,
+          -boss.spiralAngle,
+          secondaryColor,
+          0.32,
+          PATTERN_BONUS_PCT.spiralBullet,
+        );
+        if (boss.subTick % 4 === 2) {
+          this.emitAimedFan(
+            origin,
+            playerPos,
+            3,
+            0.14,
+            17.5,
+            secondaryColor,
+            0.35,
+            PATTERN_BONUS_PCT.aimedVolley,
+          );
+        }
+        boss.subTick++;
+      }
+    } else if (skill === 'Crystal Shard Nova') {
+      boss.velocity.multiplyScalar(Math.exp(-6 * dt));
+      if (boss.bulletTimer <= 0) {
+        boss.bulletTimer = enraged ? 0.26 : 0.34;
+        const ringCount = enraged ? 22 : 16;
+        const fast = boss.subTick % 2 === 0;
+        boss.spiralAngle += Math.PI / ringCount;
+        this.emitRadialRing(
+          origin,
+          ringCount,
+          fast ? 15.5 : 10.2,
+          boss.spiralAngle,
+          fast ? primaryColor : secondaryColor,
+          fast ? 0.34 : 0.4,
+          PATTERN_BONUS_PCT.spiralBullet,
+        );
+        boss.subTick++;
+      }
+    } else if (skill === 'Seismic Fist Slam') {
+      boss.velocity.multiplyScalar(Math.exp(-6 * dt));
+      if (boss.bulletTimer <= 0) {
+        boss.bulletTimer = enraged ? 0.13 : 0.165;
+        const spokes = enraged ? 8 : 6;
+        boss.spiralAngle += 0.11;
+        this.emitRadialRing(
+          origin,
+          spokes,
+          14.8,
+          boss.spiralAngle,
+          boss.subTick % 2 === 0 ? primaryColor : secondaryColor,
+          0.36,
+          PATTERN_BONUS_PCT.spiralBullet,
+        );
+        boss.subTick++;
+      }
+    } else if (skill === 'Timber Sweep') {
+      boss.velocity.multiplyScalar(Math.exp(-6 * dt));
+      if (boss.bulletTimer <= 0) {
+        boss.bulletTimer = enraged ? 0.32 : 0.42;
+        const dir = boss.subTick % 2 === 0 ? 1 : -1;
+        const arcCount = enraged ? 13 : 10;
+        const baseYaw = Math.atan2(playerPos.x - origin.x, playerPos.z - origin.z) + dir * 0.18;
+        _bossShotOrigin.set(origin.x, origin.y + 1.2, origin.z);
+        for (let k = 0; k < arcCount; k++) {
+          const offset = (k - (arcCount - 1) / 2) * 0.28;
+          _bossShotDir
+            .set(Math.sin(baseYaw + offset), 0, Math.cos(baseYaw + offset))
+            .multiplyScalar(13.5 + (k % 2) * 2.5);
+          this.spawnProjectile(
+            _bossShotOrigin,
+            _bossShotDir,
+            k % 2 === 0 ? primaryColor : secondaryColor,
+            0.35,
+            PATTERN_BONUS_PCT.aimedVolley,
+          );
+        }
+        boss.subTick++;
+      }
+    } else if (skill === 'Root Eruption' || skill === 'Quake Eruption') {
+      boss.velocity.multiplyScalar(Math.exp(-5 * dt));
+      if (boss.bulletTimer <= 0) {
+        boss.bulletTimer = enraged ? 0.15 : 0.2;
+        const arms = enraged ? 8 : 6;
+        boss.spiralAngle += 0.22;
+        this.emitRadialRing(
+          origin,
+          arms,
+          11.5,
+          boss.spiralAngle,
+          primaryColor,
+          0.35,
+          PATTERN_BONUS_PCT.spiralBullet,
+        );
+        if (boss.subTick === 3 || boss.subTick === 6) {
+          const spikeCount = enraged ? 5 : 3;
+          for (let k = 0; k < spikeCount; k++) {
+            const a = (k / spikeCount) * Math.PI * 2 + boss.spiralAngle;
+            const r = k === 0 ? 0.5 : 3.2;
+            _bossHazardPos.set(playerPos.x + Math.cos(a) * r, origin.y, playerPos.z + Math.sin(a) * r);
+            this.spawnHazard(
+              _bossHazardPos,
+              secondaryColor,
+              1.5,
+              0.72,
+              PATTERN_BONUS_PCT.groundEruption,
+            );
+          }
+        }
+        boss.subTick++;
+      }
+    } else if (skill === 'Spore Mortar') {
+      boss.velocity.multiplyScalar(Math.exp(-5 * dt));
+      if (boss.bulletTimer <= 0) {
+        boss.bulletTimer = enraged ? 0.42 : 0.55;
+        _bossShotOrigin.set(origin.x, origin.y + 2.6, origin.z);
+        const mortarCount = enraged ? 4 : 3;
+        for (let k = 0; k < mortarCount; k++) {
+          const a = (k / mortarCount) * Math.PI * 2 + boss.subTick * 0.7;
+          const targetX = playerPos.x + Math.cos(a) * (k === 0 ? 0.5 : 4.2);
+          const targetZ = playerPos.z + Math.sin(a) * (k === 0 ? 0.5 : 4.2);
+          const flightTime = 0.95;
+          _bossShotDir.set((targetX - origin.x) / flightTime, 9.0, (targetZ - origin.z) / flightTime);
+          this.spawnProjectile(
+            _bossShotOrigin,
+            _bossShotDir,
+            0xf43f5e,
+            0.46,
+            PATTERN_BONUS_PCT.heavyArtillery,
+            18.0,
+            5.5,
+          );
+        }
+        this.emitAimedFan(
+          origin,
+          playerPos,
+          enraged ? 7 : 5,
+          0.22,
+          13.5,
+          primaryColor,
+          0.34,
+          PATTERN_BONUS_PCT.aimedVolley,
+        );
+        boss.subTick++;
+      }
     } else if (skill === 'Boulder Toss') {
-      _bossShotOrigin.set(origin.x, origin.y + 2.2, origin.z);
-      _bossShotDir
-        .set(
-          playerPos.x - origin.x,
-          playerPos.y + 0.8 - (origin.y + 2.2),
-          playerPos.z - origin.z,
-        )
-        .normalize()
-        .multiplyScalar(15.5);
-      this.spawnProjectile(
-        _bossShotOrigin,
-        _bossShotDir,
-        0x94a3b8,
-        0.65,
-        Math.round(boss.baseDamage * 1.15),
-        3.5,
-        2.2,
-      );
-      boss.aiTimer = 0.8;
+      boss.velocity.multiplyScalar(Math.exp(-5 * dt));
+      if (boss.bulletTimer <= 0) {
+        boss.bulletTimer = enraged ? 0.42 : 0.55;
+        const baseYaw = Math.atan2(playerPos.x - origin.x, playerPos.z - origin.z);
+        _bossShotOrigin.set(origin.x, origin.y + 2.2, origin.z);
+        const boulderCount = enraged ? 4 : 3;
+        for (let k = 0; k < boulderCount; k++) {
+          const spread = (k - (boulderCount - 1) / 2) * 0.26;
+          _bossShotDir
+            .set(Math.sin(baseYaw + spread) * 16.5, 2.2, Math.cos(baseYaw + spread) * 16.5);
+          this.spawnProjectile(
+            _bossShotOrigin,
+            _bossShotDir,
+            0x94a3b8,
+            0.58,
+            PATTERN_BONUS_PCT.heavyArtillery,
+            6.5,
+            6.0,
+          );
+        }
+        this.emitRadialRing(
+          origin,
+          enraged ? 14 : 10,
+          11.5,
+          baseYaw,
+          primaryColor,
+          0.36,
+          PATTERN_BONUS_PCT.spiralBullet,
+        );
+        boss.subTick++;
+      }
     }
   }
 
@@ -850,7 +1289,14 @@ export class BossManager {
     playerIsDead: boolean,
     onPlayerHit: (damage: number, hitDir: THREE.Vector3) => void,
     buildingManager?: BuildingManager,
+    difficulty: DifficultyLevel = 'normal',
+    playerMaxHp = 100,
   ): void {
+    const basePct = getBossDifficultyBaseDamagePct(difficulty);
+    const safeMaxHp = Math.max(1, playerMaxHp);
+    const computeHitDamage = (bonusPct: number): number =>
+      Math.max(1, Math.round(safeMaxHp * (basePct + bonusPct)));
+
     // Update active boss projectiles
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
@@ -871,11 +1317,13 @@ export class BossManager {
       );
 
       let remove = p.life <= 0 || hitGround;
-      if (!playerIsDead && distPlayer < p.radius + 0.55) {
+      let hitPlayerDirect = false;
+      if (!playerIsDead && distPlayer < p.radius + 0.42) {
+        hitPlayerDirect = true;
         _bossHitDir.set(p.velocity.x, 0, p.velocity.z);
         if (_bossHitDir.lengthSq() > 0.001) _bossHitDir.normalize();
         else _bossHitDir.set(0, 0, 1);
-        onPlayerHit(p.damage, _bossHitDir);
+        onPlayerHit(computeHitDamage(p.patternBonusPct), _bossHitDir);
         remove = true;
       } else if (buildingManager) {
         const hitStruct = buildingManager.findStructureAtPoint(
@@ -887,13 +1335,13 @@ export class BossManager {
           remove = true;
         }
       }
-      if (!remove && hitGround && p.explodeRadius > 0) {
+      if (hitGround && p.explodeRadius > 0 && !hitPlayerDirect) {
         this.spawnShockwave(
           p.mesh.position,
           p.mat.color.getHex(),
           p.explodeRadius,
-          9.5,
-          p.damage,
+          11.0,
+          p.patternBonusPct,
         );
       }
 
@@ -925,7 +1373,7 @@ export class BossManager {
           _bossHitDir.set(playerPos.x - s.origin.x, 0, playerPos.z - s.origin.z);
           if (_bossHitDir.lengthSq() > 0.001) _bossHitDir.normalize();
           else _bossHitDir.set(0, 0, 1);
-          onPlayerHit(s.damage, _bossHitDir);
+          onPlayerHit(computeHitDamage(s.patternBonusPct), _bossHitDir);
         }
       }
 
@@ -956,7 +1404,7 @@ export class BossManager {
             _bossHitDir.set(playerPos.x - h.pos.x, 0, playerPos.z - h.pos.z);
             if (_bossHitDir.lengthSq() > 0.001) _bossHitDir.normalize();
             else _bossHitDir.set(0, 0, 1);
-            onPlayerHit(h.damage, _bossHitDir);
+            onPlayerHit(computeHitDamage(h.patternBonusPct), _bossHitDir);
           }
         }
         if (h.eruptTimer <= 0) {
@@ -969,6 +1417,7 @@ export class BossManager {
     const boss = this.activeBoss;
     if (!boss) return;
 
+    const enraged = boss.hp <= boss.maxHp * 0.5;
     boss.contactCooldown = Math.max(0, boss.contactCooldown - dt);
     if (boss.chillTimer > 0) {
       boss.chillTimer = Math.max(0, boss.chillTimer - dt);
@@ -1003,7 +1452,7 @@ export class BossManager {
 
     if (boss.aiPhase === 'chase') {
       if (!playerIsDead && distXZ > 0.5) {
-        const effectiveBossSpeed = boss.speed * boss.chillFactor;
+        const effectiveBossSpeed = boss.speed * (enraged ? 1.18 : 1.0) * boss.chillFactor;
         boss.velocity.x = THREE.MathUtils.damp(
           boss.velocity.x,
           (dx / distXZ) * effectiveBossSpeed,
@@ -1019,60 +1468,55 @@ export class BossManager {
       } else {
         boss.velocity.multiplyScalar(Math.exp(-4 * dt));
       }
+
+      // Phase 2 enraged ambient bullet pulse while chasing so bullet-hell pressure stays relentless
+      if (enraged && !playerIsDead) {
+        boss.ambientTimer -= dt;
+        if (boss.ambientTimer <= 0) {
+          boss.ambientTimer = 0.55;
+          boss.spiralAngle += 0.35;
+          const color =
+            boss.type === 'deer' ? 0xfbbf24 : boss.type === 'tree' ? 0x4ade80 : 0x38bdf8;
+          this.emitRadialRing(
+            boss.group.position,
+            10,
+            11.0,
+            boss.spiralAngle,
+            color,
+            0.32,
+            PATTERN_BONUS_PCT.spiralBullet,
+          );
+        }
+      }
+
       if (boss.aiTimer <= 0 && !playerIsDead) {
         boss.currentSkill = boss.skillList[boss.skillIndex % boss.skillList.length];
         boss.skillIndex += 1;
         boss.aiPhase = 'telegraph';
-        boss.aiTimer = 0.85;
+        boss.aiTimer = enraged ? 0.38 : 0.52;
       }
     } else if (boss.aiPhase === 'telegraph') {
       boss.velocity.multiplyScalar(Math.exp(-8 * dt));
-      boss.coreMat.emissiveIntensity = 1.8 + Math.sin(elapsed * 22) * 0.6;
+      boss.coreMat.emissiveIntensity = 1.9 + Math.sin(elapsed * 26) * 0.7;
       if (boss.aiTimer <= 0) {
         boss.coreMat.emissiveIntensity = 1.0;
         boss.aiPhase = 'execute';
         this.executeBossSkillStart(boss, playerPos);
       }
     } else if (boss.aiPhase === 'execute') {
-      if (
-        boss.currentSkill === 'Antler Charge' ||
-        boss.currentSkill === 'Granite Rush'
-      ) {
-        const chargeSpeed = boss.currentSkill === 'Antler Charge' ? 14.5 : 11.5;
-        boss.velocity.x = boss.chargeDir.x * chargeSpeed;
-        boss.velocity.z = boss.chargeDir.z * chargeSpeed;
-      } else if (boss.currentSkill === 'Stag Leap Slam') {
-        const progress = 1 - Math.max(0, boss.aiTimer / 0.9);
-        boss.velocity.x = boss.chargeDir.x * 10.5;
-        boss.velocity.z = boss.chargeDir.z * 10.5;
-        const arc = Math.sin(progress * Math.PI) * 3.8;
-        boss.visualRoot.position.y = arc;
-        if (boss.aiTimer <= 0.04 && boss.subTick === 0) {
-          boss.subTick = 1;
-          this.spawnShockwave(boss.group.position, 0xfbbf24, 6.0, 9.0, boss.baseDamage);
-        }
-      } else if (
-        boss.currentSkill === 'Canopy Quake' &&
-        boss.subTick === 1 &&
-        boss.aiTimer < 0.45
-      ) {
-        boss.subTick = 0;
-        this.spawnShockwave(boss.group.position, 0x4ade80, 7.5, 9.0, boss.baseDamage);
-      } else {
-        boss.velocity.multiplyScalar(Math.exp(-6 * dt));
-      }
+      this.executeBossSkillTick(boss, dt, playerPos);
 
       if (boss.aiTimer <= 0) {
         boss.subTick = 0;
         boss.visualRoot.position.y = 0;
         boss.aiPhase = 'recover';
-        boss.aiTimer = 0.6;
+        boss.aiTimer = enraged ? 0.18 : 0.3;
       }
     } else {
       boss.velocity.multiplyScalar(Math.exp(-6 * dt));
       if (boss.aiTimer <= 0) {
         boss.aiPhase = 'chase';
-        boss.aiTimer = 1.85;
+        boss.aiTimer = enraged ? 0.55 : 0.9;
       }
     }
 
@@ -1159,7 +1603,13 @@ export class BossManager {
       _bossHitDir.set(dx, 0, dz);
       if (_bossHitDir.lengthSq() > 0.001) _bossHitDir.normalize();
       else _bossHitDir.set(0, 0, 1);
-      onPlayerHit(boss.baseDamage, _bossHitDir);
+      const isCharging =
+        boss.aiPhase === 'execute' &&
+        (boss.currentSkill === 'Antler Charge' || boss.currentSkill === 'Granite Rush');
+      const contactBonus = isCharging
+        ? PATTERN_BONUS_PCT.chargeAssault
+        : PATTERN_BONUS_PCT.contact;
+      onPlayerHit(computeHitDamage(contactBonus), _bossHitDir);
     }
   }
 

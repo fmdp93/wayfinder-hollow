@@ -2,7 +2,18 @@ import * as THREE from 'three';
 import { BossManager } from './bosses';
 import { Enemy, EnemyManager } from './enemies';
 import { MaterialPalette } from './materials';
-import { getTowerFloorSurfaceAt } from './terrain';
+import {
+  BOSS_ALTARS,
+  TOWER_CIRCULAR_RADIUS,
+  TOWER_FLOORS,
+  TOWER_FLOOR_HEIGHT,
+  TOWER_SLAB_THICKNESS,
+  TOWER_SQUARE_HALF,
+  getTowerBaseY,
+  getTowerFloorSurfaceAt,
+  getTowerRooftopY,
+  isTowerSquare,
+} from './terrain';
 import {
   BossType,
   EnemyType,
@@ -26,6 +37,29 @@ const NEUTRAL_TOMES: TomeComputedBonuses = {
   damageMult: 1,
   expMultBonus: 0,
 };
+
+const SHOT_SPAWN_OFFSET = 0.65;
+
+const FIREBALL_SPEED = 16.0;
+const FIREBALL_LIFE = 2.4;
+// Effective target range capped safely within actual travel distance (0.65 + 16 * 2.4 = 39.05m)
+const FIREBALL_TARGET_RANGE = 34.0;
+const FIREBALL_PREFER_RANGE = 24.0;
+
+const IVORY_ARROW_SPEED = 23.5;
+const IVORY_ARROW_LIFE = 1.75;
+// Effective target range capped safely within actual travel distance (0.65 + 23.5 * 1.75 = 41.78m)
+const IVORY_ARROW_TARGET_RANGE = 36.0;
+const IVORY_ARROW_PREFER_RANGE = 25.0;
+
+const SHURIKEN_SPEED = 19.0;
+const SHURIKEN_LIFE = 2.8;
+// Effective target range capped safely within actual travel distance (0.65 + 19 * 2.8 = 53.85m)
+const SHURIKEN_TARGET_RANGE = 44.0;
+const SHURIKEN_PREFER_RANGE = 30.0;
+
+const METEOR_TARGET_RANGE = 36.0;
+const METEOR_PREFER_RANGE = 26.0;
 
 interface FireballProjectile {
   kind: 'fireball';
@@ -386,6 +420,34 @@ export class SkillManager {
       : enemy.group.position.y + 0.55;
   }
 
+  private getTowerFloorZone(
+    x: number,
+    footY: number,
+    z: number,
+  ): { bossId: BossType; floor: number } | null {
+    for (let i = 0; i < BOSS_ALTARS.length; i++) {
+      const altar = BOSS_ALTARS[i];
+      const insideXZ = isTowerSquare(altar.id)
+        ? Math.abs(x - altar.x) <= TOWER_SQUARE_HALF + 0.5 &&
+          Math.abs(z - altar.z) <= TOWER_SQUARE_HALF + 0.5
+        : Math.hypot(x - altar.x, z - altar.z) <= TOWER_CIRCULAR_RADIUS + 0.5;
+      if (!insideXZ) continue;
+      const baseY = getTowerBaseY(altar);
+      const roofY = getTowerRooftopY(altar);
+      if (footY < baseY - 1.5 || footY > roofY + 18.0) return null;
+      const heightAboveBase = Math.max(0, footY - baseY);
+      const floor = Math.min(
+        TOWER_FLOORS,
+        Math.floor(
+          Math.max(0, heightAboveBase - (TOWER_SLAB_THICKNESS - 0.15)) /
+            TOWER_FLOOR_HEIGHT,
+        ) + 1,
+      );
+      return { bossId: altar.id, floor };
+    }
+    return null;
+  }
+
   private buildTargetPool(
     origin: THREE.Vector3,
     enemies: readonly Enemy[],
@@ -393,9 +455,11 @@ export class SkillManager {
     excludeIds?: Set<number>,
     maxRange = 55,
     preferRange = 36,
+    originFootY = origin.y - 1.05,
   ): TargetCandidate[] {
     const preferSq = preferRange * preferRange;
     const maxSq = maxRange * maxRange;
+    const originZone = this.getTowerFloorZone(origin.x, originFootY, origin.z);
     _nearTargetPool.length = 0;
     _farTargetPool.length = 0;
     let nearIdx = 0;
@@ -433,6 +497,7 @@ export class SkillManager {
 
     for (let i = 0; i < enemies.length; i++) {
       const enemy = enemies[i];
+      if (enemy.hp <= 0 || !enemy.group.visible) continue;
       if (excludeIds?.has(enemy.id)) continue;
       const ex = enemy.group.position.x;
       const ey = this.getEnemyCenterY(enemy);
@@ -442,6 +507,16 @@ export class SkillManager {
       const dz = ez - origin.z;
       const distSq = dx * dx + dy * dy + dz * dz;
       if (distSq <= maxSq) {
+        const targetZone = this.getTowerFloorZone(ex, enemy.group.position.y, ez);
+        if (
+          originZone === null
+            ? targetZone !== null
+            : targetZone === null ||
+              targetZone.bossId !== originZone.bossId ||
+              targetZone.floor !== originZone.floor
+        ) {
+          continue;
+        }
         if (distSq <= preferSq) {
           pushNear(enemy.id, ex, ey, ez);
         } else {
@@ -451,7 +526,7 @@ export class SkillManager {
     }
 
     const boss = bossManager.getActiveBoss();
-    if (boss && !excludeIds?.has(-1)) {
+    if (boss && boss.hp > 0 && !excludeIds?.has(-1)) {
       const bx = boss.group.position.x;
       const by = boss.group.position.y + 1.5;
       const bz = boss.group.position.z;
@@ -460,10 +535,19 @@ export class SkillManager {
       const dz = bz - origin.z;
       const distSq = dx * dx + dy * dy + dz * dz;
       if (distSq <= maxSq) {
-        if (distSq <= preferSq) {
-          pushNear(-1, bx, by, bz);
-        } else {
-          pushFar(-1, bx, by, bz);
+        const bossZone = this.getTowerFloorZone(bx, boss.group.position.y, bz);
+        const sameZone =
+          originZone === null
+            ? bossZone === null
+            : bossZone !== null &&
+              bossZone.bossId === originZone.bossId &&
+              bossZone.floor === originZone.floor;
+        if (sameZone) {
+          if (distSq <= preferSq) {
+            pushNear(-1, bx, by, bz);
+          } else {
+            pushFar(-1, bx, by, bz);
+          }
         }
       }
     }
@@ -486,6 +570,7 @@ export class SkillManager {
       excludeIds,
       maxRange,
       preferRange,
+      origin.y - 0.55,
     );
     if (pool.length === 0) return null;
     return pool[Math.floor(Math.random() * pool.length)];
@@ -506,7 +591,7 @@ export class SkillManager {
     stats: FireballComputedStats,
   ): void {
     this.enforceProjectileCap();
-    const speed = 16.0;
+    const speed = FIREBALL_SPEED;
     let p = this.fireballPool.pop();
     if (!p) {
       const group = new THREE.Group();
@@ -525,7 +610,7 @@ export class SkillManager {
         radius: stats.radius,
         maxTargets: stats.maxTargets,
         hitIds: new Set<number>(),
-        life: 2.4,
+        life: FIREBALL_LIFE,
       };
     }
 
@@ -540,7 +625,7 @@ export class SkillManager {
     p.radius = stats.radius;
     p.maxTargets = stats.maxTargets;
     p.hitIds.clear();
-    p.life = 2.4;
+    p.life = FIREBALL_LIFE;
     this.projectiles.push(p);
   }
 
@@ -571,7 +656,7 @@ export class SkillManager {
         radius: stats.radius,
         maxTargets: Math.max(1, sizeLevel),
         hitIds: new Set<number>(),
-        life: 1.75,
+        life: IVORY_ARROW_LIFE,
       };
     }
 
@@ -581,14 +666,14 @@ export class SkillManager {
     _lookTarget.copy(origin).add(direction);
     p.group.lookAt(_lookTarget);
     p.group.visible = true;
-    p.velocity.copy(direction).multiplyScalar(23.5);
+    p.velocity.copy(direction).multiplyScalar(IVORY_ARROW_SPEED);
     p.damage = stats.baseDamage;
     p.critChance = stats.critChance;
     p.critMultiplier = stats.critMultiplier;
     p.radius = stats.radius;
     p.maxTargets = Math.max(1, sizeLevel);
     p.hitIds.clear();
-    p.life = 1.75;
+    p.life = IVORY_ARROW_LIFE;
     this.projectiles.push(p);
   }
 
@@ -598,7 +683,7 @@ export class SkillManager {
     stats: WoodenShurikenComputedStats,
   ): void {
     this.enforceProjectileCap();
-    const speed = 19.0;
+    const speed = SHURIKEN_SPEED;
     let p = this.shurikenPool.pop();
     if (!p) {
       const group = new THREE.Group();
@@ -616,7 +701,7 @@ export class SkillManager {
         damage: stats.damage,
         remainingBounces: stats.bounces,
         hitIds: new Set<number>(),
-        life: 2.8,
+        life: SHURIKEN_LIFE,
       };
     }
 
@@ -628,7 +713,7 @@ export class SkillManager {
     p.damage = stats.damage;
     p.remainingBounces = stats.bounces;
     p.hitIds.clear();
-    p.life = 2.8;
+    p.life = SHURIKEN_LIFE;
     this.projectiles.push(p);
   }
 
@@ -749,134 +834,168 @@ export class SkillManager {
 
     this.castSoundCooldown = Math.max(0, this.castSoundCooldown - dt);
     let anySkillCastThisFrame = false;
-    const targetPool =
-      !playerIsDead && autoShootEnabled
-        ? this.buildTargetPool(_originCenter, enemies, bossManager)
-        : null;
-    const pickTarget = () =>
-      targetPool && targetPool.length > 0
-        ? targetPool[Math.floor(Math.random() * targetPool.length)]
-        : null;
+    const pickFromPool = (pool: TargetCandidate[] | null) =>
+      pool && pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : null;
 
-    // 1. Fireball (Sequential straight-line shots spaced evenly across interval, aimed at random enemies)
+    // 1. Fireball (Sequential straight-line shots spaced evenly across interval, aimed only within Fireball's flight range)
     if (!playerIsDead && autoShootEnabled && unlocked.fireball) {
       const fbStats = computeFireballStats(upgrades.fireball, tomes);
       const evenInterval = Math.max(0.012, fbStats.interval / Math.max(1, fbStats.quantity));
       this.fireballTimer -= dt;
-      let fired = 0;
-      while (this.fireballTimer <= 0 && fired < 6) {
-        const target = pickTarget();
-        if (!target) {
-          this.fireballTimer = 0;
-          break;
+      if (this.fireballTimer <= 0) {
+        const fbPool = this.buildTargetPool(
+          _originCenter,
+          enemies,
+          bossManager,
+          undefined,
+          FIREBALL_TARGET_RANGE,
+          FIREBALL_PREFER_RANGE,
+        );
+        let fired = 0;
+        while (this.fireballTimer <= 0 && fired < 6) {
+          const target = pickFromPool(fbPool);
+          if (!target) {
+            this.fireballTimer = 0;
+            break;
+          }
+          this.fireballTimer += evenInterval;
+          _dir
+            .set(
+              target.x - _originCenter.x,
+              target.y - _originCenter.y,
+              target.z - _originCenter.z,
+            )
+            .normalize();
+          _shotOrigin.copy(_originCenter).addScaledVector(_dir, SHOT_SPAWN_OFFSET);
+          this.spawnFireball(_shotOrigin, _dir, fbStats);
+          anySkillCastThisFrame = true;
+          fired++;
         }
-        this.fireballTimer += evenInterval;
-        _dir
-          .set(
-            target.x - _originCenter.x,
-            target.y - _originCenter.y,
-            target.z - _originCenter.z,
-          )
-          .normalize();
-        _shotOrigin.copy(_originCenter).addScaledVector(_dir, 0.65);
-        this.spawnFireball(_shotOrigin, _dir, fbStats);
-        anySkillCastThisFrame = true;
-        fired++;
       }
       if (this.fireballTimer < -evenInterval * 2) {
         this.fireballTimer = 0;
       }
     }
 
-    // 2. Ivory Arrow (Chaotic burst volley targeting random nearby enemies)
+    // 2. Ivory Arrow (Chaotic burst volley targeting only enemies within Ivory Arrow's flight range)
     if (!playerIsDead && autoShootEnabled && unlocked.ivory_arrow) {
       const iaStats = computeIvoryArrowStats(upgrades.ivoryArrow, tomes);
       const castInterval = Math.max(0.04, iaStats.interval);
       this.ivoryTimer -= dt;
-      let casts = 0;
-      while (this.ivoryTimer <= 0 && casts < 3) {
-        const firstTarget = pickTarget();
-        if (!firstTarget) {
-          this.ivoryTimer = 0;
-          break;
+      if (this.ivoryTimer <= 0) {
+        const iaPool = this.buildTargetPool(
+          _originCenter,
+          enemies,
+          bossManager,
+          undefined,
+          IVORY_ARROW_TARGET_RANGE,
+          IVORY_ARROW_PREFER_RANGE,
+        );
+        let casts = 0;
+        while (this.ivoryTimer <= 0 && casts < 3) {
+          const firstTarget = pickFromPool(iaPool);
+          if (!firstTarget) {
+            this.ivoryTimer = 0;
+            break;
+          }
+          this.ivoryTimer += castInterval;
+          const count = iaStats.quantity;
+          const spreadStep = Math.min(0.14, 0.7 / Math.max(1, count));
+          for (let k = 0; k < count; k++) {
+            const shotTarget = k === 0 ? firstTarget : pickFromPool(iaPool) ?? firstTarget;
+            _baseDir
+              .set(
+                shotTarget.x - _originCenter.x,
+                shotTarget.y - _originCenter.y,
+                shotTarget.z - _originCenter.z,
+              )
+              .normalize();
+            const baseYaw = Math.atan2(_baseDir.x, _baseDir.z);
+            const jitter =
+              shotTarget.id === firstTarget.id && count > 1
+                ? (k - (count - 1) / 2) * spreadStep
+                : (Math.random() - 0.5) * 0.08;
+            _shotDir
+              .set(Math.sin(baseYaw + jitter), _baseDir.y, Math.cos(baseYaw + jitter))
+              .normalize();
+            _shotOrigin.copy(_originCenter).addScaledVector(_shotDir, SHOT_SPAWN_OFFSET);
+            this.spawnIvoryArrow(_shotOrigin, _shotDir, iaStats, upgrades.ivoryArrow.size);
+          }
+          anySkillCastThisFrame = true;
+          casts++;
         }
-        this.ivoryTimer += castInterval;
-        const count = iaStats.quantity;
-        const spreadStep = Math.min(0.14, 0.7 / Math.max(1, count));
-        for (let k = 0; k < count; k++) {
-          const shotTarget = k === 0 ? firstTarget : pickTarget() ?? firstTarget;
-          _baseDir
-            .set(
-              shotTarget.x - _originCenter.x,
-              shotTarget.y - _originCenter.y,
-              shotTarget.z - _originCenter.z,
-            )
-            .normalize();
-          const baseYaw = Math.atan2(_baseDir.x, _baseDir.z);
-          const jitter =
-            shotTarget.id === firstTarget.id && count > 1
-              ? (k - (count - 1) / 2) * spreadStep
-              : (Math.random() - 0.5) * 0.08;
-          _shotDir
-            .set(Math.sin(baseYaw + jitter), _baseDir.y, Math.cos(baseYaw + jitter))
-            .normalize();
-          _shotOrigin.copy(_originCenter).addScaledVector(_shotDir, 0.65);
-          this.spawnIvoryArrow(_shotOrigin, _shotDir, iaStats, upgrades.ivoryArrow.size);
-        }
-        anySkillCastThisFrame = true;
-        casts++;
       }
       if (this.ivoryTimer < -castInterval * 2) {
         this.ivoryTimer = 0;
       }
     }
 
-    // 3. Wooden Shuriken (Straight-line throws toward random enemies + Ricochet Bounce, spaced evenly per second)
+    // 3. Wooden Shuriken (Straight-line throws toward enemies within flight range + Ricochet Bounce)
     if (!playerIsDead && autoShootEnabled && unlocked.wooden_shuriken) {
       const wsStats = computeWoodenShurikenStats(upgrades.woodenShuriken, tomes);
       const evenInterval = Math.max(0.012, wsStats.interval / Math.max(1, wsStats.quantity));
       this.shurikenTimer -= dt;
-      let fired = 0;
-      while (this.shurikenTimer <= 0 && fired < 6) {
-        const target = pickTarget();
-        if (!target) {
-          this.shurikenTimer = 0;
-          break;
+      if (this.shurikenTimer <= 0) {
+        const wsPool = this.buildTargetPool(
+          _originCenter,
+          enemies,
+          bossManager,
+          undefined,
+          SHURIKEN_TARGET_RANGE,
+          SHURIKEN_PREFER_RANGE,
+        );
+        let fired = 0;
+        while (this.shurikenTimer <= 0 && fired < 6) {
+          const target = pickFromPool(wsPool);
+          if (!target) {
+            this.shurikenTimer = 0;
+            break;
+          }
+          this.shurikenTimer += evenInterval;
+          _shotDir
+            .set(
+              target.x - _originCenter.x,
+              target.y - _originCenter.y,
+              target.z - _originCenter.z,
+            )
+            .normalize();
+          _shotOrigin.copy(_originCenter).addScaledVector(_shotDir, SHOT_SPAWN_OFFSET);
+          this.spawnWoodenShuriken(_shotOrigin, _shotDir, wsStats);
+          anySkillCastThisFrame = true;
+          fired++;
         }
-        this.shurikenTimer += evenInterval;
-        _shotDir
-          .set(
-            target.x - _originCenter.x,
-            target.y - _originCenter.y,
-            target.z - _originCenter.z,
-          )
-          .normalize();
-        _shotOrigin.copy(_originCenter).addScaledVector(_shotDir, 0.65);
-        this.spawnWoodenShuriken(_shotOrigin, _shotDir, wsStats);
-        anySkillCastThisFrame = true;
-        fired++;
       }
       if (this.shurikenTimer < -evenInterval * 2) {
         this.shurikenTimer = 0;
       }
     }
 
-    // 4. Meteor (Sky impact AoE targeting random enemies, spaced evenly across interval)
+    // 4. Meteor (Sky impact AoE targeting enemies within combat range)
     if (!playerIsDead && autoShootEnabled && unlocked.meteor) {
       const mStats = computeMeteorStats(upgrades.meteor, tomes);
       const evenInterval = Math.max(0.018, mStats.interval / Math.max(1, mStats.quantity));
       this.meteorTimer -= dt;
-      let fired = 0;
-      while (this.meteorTimer <= 0 && fired < 6) {
-        const target = pickTarget();
-        if (!target) {
-          this.meteorTimer = 0;
-          break;
+      if (this.meteorTimer <= 0) {
+        const mPool = this.buildTargetPool(
+          _originCenter,
+          enemies,
+          bossManager,
+          undefined,
+          METEOR_TARGET_RANGE,
+          METEOR_PREFER_RANGE,
+        );
+        let fired = 0;
+        while (this.meteorTimer <= 0 && fired < 6) {
+          const target = pickFromPool(mPool);
+          if (!target) {
+            this.meteorTimer = 0;
+            break;
+          }
+          this.meteorTimer += evenInterval;
+          this.spawnMeteor(target.x, target.y, target.z, mStats);
+          anySkillCastThisFrame = true;
+          fired++;
         }
-        this.meteorTimer += evenInterval;
-        this.spawnMeteor(target.x, target.y, target.z, mStats);
-        anySkillCastThisFrame = true;
-        fired++;
       }
       if (this.meteorTimer < -evenInterval * 2) {
         this.meteorTimer = 0;
@@ -1040,13 +1159,14 @@ export class SkillManager {
                 if (p.remainingBounces > 0) {
                   p.remainingBounces -= 1;
                   _bounceOrigin.copy(p.group.position);
+                  const bounceRange = Math.min(18, Math.max(0, p.speed * p.life * 0.9));
                   const next = this.findRandomTarget(
                     _bounceOrigin,
                     enemyManager.getEnemies(),
                     bossManager,
                     p.hitIds,
-                    18,
-                    16,
+                    bounceRange,
+                    Math.min(16, bounceRange),
                   );
                   if (next) {
                     p.velocity
@@ -1100,13 +1220,14 @@ export class SkillManager {
               if (p.remainingBounces > 0) {
                 p.remainingBounces -= 1;
                 _bounceOrigin.copy(p.group.position);
+                const bounceRange = Math.min(18, Math.max(0, p.speed * p.life * 0.9));
                 const next = this.findRandomTarget(
                   _bounceOrigin,
                   enemyManager.getEnemies(),
                   bossManager,
                   p.hitIds,
-                  18,
-                  16,
+                  bounceRange,
+                  Math.min(16, bounceRange),
                 );
                 if (next) {
                   p.velocity

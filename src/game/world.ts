@@ -41,6 +41,7 @@ export interface WorldAssets {
   restoreAllHarvestNodes: () => void;
   setActiveDesertCheckpoint: (index: number) => void;
   randomizeTowerFloorTraps: (bossType: BossType, floor: number) => void;
+  syncTowerShortcuts: (shortcuts: Record<BossType, number>) => void;
   updateTowers: (
     dt: number,
     elapsed: number,
@@ -1657,6 +1658,7 @@ export function buildWorld(
     restoreAllHarvestNodes,
     setActiveDesertCheckpoint,
     randomizeTowerFloorTraps: towerBuild.randomizeFloorTraps,
+    syncTowerShortcuts: towerBuild.syncTowerShortcuts,
     updateTowers,
     getMovingPlatformDeltaAt,
     altarSigils,

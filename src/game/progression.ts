@@ -224,14 +224,18 @@ export function getCharacterDef(id: CharacterId): CharacterDef {
   return CHARACTER_DEFS.find((c) => c.id === id) ?? CHARACTER_DEFS[0];
 }
 
+export const MAX_LIFESTEAL_RANK = 8;
+export const LIFESTEAL_PCT_PER_RANK = 0.005;
+export const MAX_LIFESTEAL_PCT = 0.04;
+
 export const TOME_DEFS: TomeDef[] = [
   {
     key: 'lifesteal',
     name: 'Tome of Lifesteal',
-    description: 'Heals a percentage of all skill and strike damage dealt.',
-    baseCost: 14,
-    costStep: 10,
-    bonusPerLevelLabel: '+2% Lifesteal per rank',
+    description: 'Restores a small fraction of skill damage dealt (sustain capped per sec).',
+    baseCost: 18,
+    costStep: 14,
+    bonusPerLevelLabel: '+0.5% Lifesteal per rank (4% max)',
     accentHex: '#f43f5e',
   },
   {
@@ -290,7 +294,7 @@ export function getTomeDef(key: TomeKey): TomeDef {
 
 export function computeTomeBonuses(levels: TomeLevels): TomeComputedBonuses {
   return {
-    lifestealPct: levels.lifesteal * 0.02,
+    lifestealPct: Math.min(MAX_LIFESTEAL_PCT, levels.lifesteal * LIFESTEAL_PCT_PER_RANK),
     attackSpeedMult: 1 + levels.attack_speed * 0.12,
     critChanceBonus: levels.crit_chance * 0.08,
     damageMult: 1 + levels.damage * 0.15,

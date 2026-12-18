@@ -45,6 +45,12 @@ export interface MaterialPalette {
   rock: THREE.MeshStandardMaterial;
   brass: THREE.MeshStandardMaterial;
   shardCore: THREE.MeshPhysicalMaterial;
+  // Biome Tower architectural materials
+  deerLimestone: THREE.MeshStandardMaterial;
+  deerCedar: THREE.MeshStandardMaterial;
+  treeRedwood: THREE.MeshStandardMaterial;
+  golemBasalt: THREE.MeshStandardMaterial;
+  golemSandstone: THREE.MeshStandardMaterial;
   // Biome world props
   mushroomCap: THREE.MeshStandardMaterial;
   mushroomStem: THREE.MeshStandardMaterial;
@@ -988,6 +994,51 @@ export function createMaterialPalette(
     clearcoatRoughness: 0.05,
   });
 
+  const deerLimestone = new THREE.MeshStandardMaterial({
+    map: textures.stoneTrim,
+    bumpMap: textures.stoneBump,
+    bumpScale: 0.036,
+    color: 0xe6e3d8,
+    roughness: 0.76,
+    metalness: 0.05,
+  });
+
+  const deerCedar = new THREE.MeshStandardMaterial({
+    map: textures.wood,
+    bumpMap: textures.woodBump,
+    bumpScale: 0.04,
+    color: 0x7a5136,
+    roughness: 0.86,
+    metalness: 0.02,
+  });
+
+  const treeRedwood = new THREE.MeshStandardMaterial({
+    map: textures.bark,
+    bumpMap: textures.barkBump,
+    bumpScale: 0.055,
+    color: 0x4f3222,
+    roughness: 0.94,
+    metalness: 0.0,
+  });
+
+  const golemBasalt = new THREE.MeshStandardMaterial({
+    map: textures.rock,
+    bumpMap: textures.rockBump,
+    bumpScale: 0.045,
+    color: 0x2f2d34,
+    roughness: 0.68,
+    metalness: 0.2,
+  });
+
+  const golemSandstone = new THREE.MeshStandardMaterial({
+    map: textures.stone,
+    bumpMap: textures.stoneBump,
+    bumpScale: 0.042,
+    color: 0xd9b273,
+    roughness: 0.88,
+    metalness: 0.04,
+  });
+
   const mushroomCap = new THREE.MeshStandardMaterial({
     color: 0xc93b3b,
     emissive: 0x450a0a,
@@ -1240,6 +1291,11 @@ export function createMaterialPalette(
     rock,
     brass,
     shardCore,
+    deerLimestone,
+    deerCedar,
+    treeRedwood,
+    golemBasalt,
+    golemSandstone,
     mushroomCap,
     mushroomStem,
     reed,
@@ -1285,6 +1341,11 @@ export function createMaterialPalette(
     rock,
     brass,
     shardCore,
+    deerLimestone,
+    deerCedar,
+    treeRedwood,
+    golemBasalt,
+    golemSandstone,
     mushroomCap,
     mushroomStem,
     reed,

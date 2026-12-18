@@ -7,6 +7,11 @@ export class SoundEffects {
   private masterGain: GainNode | null = null;
   private muted = false;
   private volume = 1.0;
+  private onUnlockCallback: (() => void) | null = null;
+
+  public setOnUnlock(cb: () => void): void {
+    this.onUnlockCallback = cb;
+  }
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
@@ -58,6 +63,7 @@ export class SoundEffects {
 
   public unlock(): void {
     this.ensureContext();
+    this.onUnlockCallback?.();
   }
 
   public playFootstep(sprinting: boolean): void {

@@ -475,33 +475,269 @@ export interface TowerShaftHole {
   hd: number;
 }
 
-// Floor 1->2 (idx 0) through Floor 6->7 Rooftop (idx 5) shaft positions anywhere inside towers (not all on building sides)
+// Floor 1->2 (idx 0) through Floor 6->7 Rooftop (idx 5) shaft positions inside stepped/tapered tower tiers
 const SQUARE_SHAFT_HOLES: TowerShaftHole[] = [
   { cx: 0.0, cz: 0.0, hw: 7.4, hd: 7.4 },     // F1->F2: Dead center atrium shaft
-  { cx: -19.5, cz: -1.5, hw: 7.2, hd: 7.2 },  // F2->F3: West mid-inner wing
-  { cx: 1.5, cz: -19.5, hw: 7.2, hd: 7.2 },   // F3->F4: North mid-inner wing
-  { cx: 19.5, cz: 2.0, hw: 7.2, hd: 7.2 },    // F4->F5: East mid-inner wing
-  { cx: -1.5, cz: 19.5, hw: 7.2, hd: 7.2 },   // F5->F6: South mid-inner wing
-  { cx: 0.0, cz: -19.2, hw: 7.0, hd: 7.0 },   // F6->F7 Roof: North interior hatch (clear of (0,0) Boss Altar)
+  { cx: -18.0, cz: -1.5, hw: 7.0, hd: 7.0 },  // F2->F3: West mid-inner wing
+  { cx: 1.5, cz: -16.5, hw: 7.0, hd: 7.0 },   // F3->F4: North mid-inner wing
+  { cx: 16.5, cz: 2.0, hw: 7.0, hd: 7.0 },    // F4->F5: East mid-inner wing
+  { cx: -1.5, cz: 15.0, hw: 6.8, hd: 6.8 },   // F5->F6: South mid-inner wing
+  { cx: 0.0, cz: -15.0, hw: 6.8, hd: 6.8 },   // F6->F7 Roof: North interior hatch
 ];
 
 const DEER_SHAFT_HOLES: TowerShaftHole[] = [
-  { cx: 0.0, cz: 32.0, hw: 7.4, hd: 7.4 },    // F1->F2: South-mid interior (away from -55 North gate & 21m pillars)
+  { cx: 0.0, cz: 30.0, hw: 7.4, hd: 7.4 },    // F1->F2: South-mid interior
   { cx: 0.0, cz: 0.0, hw: 7.4, hd: 7.4 },     // F2->F3: Dead center sanctum shaft
-  { cx: -32.0, cz: -10.0, hw: 7.4, hd: 7.4 }, // F3->F4: West inner-mid bay
-  { cx: 24.0, cz: -24.0, hw: 7.4, hd: 7.4 },  // F4->F5: Northeast mid-ring bay
-  { cx: 31.0, cz: 14.0, hw: 7.4, hd: 7.4 },   // F5->F6: East-southeast mid bay
-  { cx: -20.0, cz: 22.0, hw: 7.0, hd: 7.0 },  // F6->F7 Roof: Southwest interior hatch (clear of Boss Altar)
+  { cx: -30.0, cz: -10.0, hw: 7.2, hd: 7.2 }, // F3->F4: West inner-mid bay
+  { cx: 22.0, cz: -22.0, hw: 7.2, hd: 7.2 },  // F4->F5: Northeast mid-ring bay
+  { cx: 26.0, cz: 12.0, hw: 7.0, hd: 7.0 },   // F5->F6: East-southeast mid bay
+  { cx: -18.0, cz: 20.0, hw: 6.8, hd: 6.8 },  // F6->F7 Roof: Southwest interior hatch
 ];
 
 const TREE_SHAFT_HOLES: TowerShaftHole[] = [
   { cx: 0.0, cz: 0.0, hw: 7.4, hd: 7.4 },     // F1->F2: Dead center atrium shaft
-  { cx: 30.5, cz: -12.0, hw: 7.4, hd: 7.4 },  // F2->F3: East-northeast inner bay
-  { cx: -28.0, cz: -22.0, hw: 7.4, hd: 7.4 }, // F3->F4: Northwest mid bay
-  { cx: -24.0, cz: 24.0, hw: 7.4, hd: 7.4 },  // F4->F5: Southwest mid bay
-  { cx: 22.0, cz: 26.0, hw: 7.4, hd: 7.4 },   // F5->F6: Southeast mid bay
-  { cx: 0.0, cz: -28.0, hw: 7.0, hd: 7.0 },   // F6->F7 Roof: North interior hatch (clear of Boss Altar)
+  { cx: 29.0, cz: -11.5, hw: 7.2, hd: 7.2 },  // F2->F3: East-northeast inner bay
+  { cx: -26.5, cz: -20.5, hw: 7.2, hd: 7.2 }, // F3->F4: Northwest mid bay
+  { cx: -23.0, cz: 22.5, hw: 7.2, hd: 7.2 },  // F4->F5: Southwest mid bay
+  { cx: 22.0, cz: 24.5, hw: 7.0, hd: 7.0 },   // F5->F6: Southeast mid bay
+  { cx: 0.0, cz: -26.0, hw: 6.8, hd: 6.8 },   // F6->F7 Roof: North interior hatch
 ];
+
+export const TOWER_REST_LANDING_RADIUS = 6.2;
+
+export function getTowerTierWallExtent(bossId: BossType, floorIdx: number): number {
+  if (bossId === 'golem') {
+    if (floorIdx <= 1) return 30.0;
+    if (floorIdx <= 3) return 27.5;
+    return 25.0;
+  }
+  if (bossId === 'deer') {
+    if (floorIdx <= 1) return 55.0;
+    if (floorIdx <= 3) return 51.5;
+    return 48.0;
+  }
+  // Giant Tree Tower: flared lower trunk, tapered waist, wide upper canopy crown
+  if (floorIdx <= 1) return 55.0;
+  if (floorIdx <= 3) return 50.5;
+  return 52.5;
+}
+
+export interface TowerFloorTheme {
+  name: string;
+  subtitle: string;
+}
+
+const TOWER_FLOOR_THEMES: Record<BossType, TowerFloorTheme[]> = {
+  deer: [
+    { name: 'Staghorn Gatehouse', subtitle: 'Safe Hearth Foyer & Frost Shortcut Bay' },
+    { name: 'Twin-Ring Antler Gallery', subtitle: 'Timber Pillars & Shifting Frost Lanes' },
+    { name: 'Frost Sanctuary Landing', subtitle: 'Mid-Spire Rest Terrace · Floor 3 Wind-Lift' },
+    { name: 'Suspended Cedar Span', subtitle: 'Tapered Timber Ribs & Gale Gauntlet' },
+    { name: 'Celestial Horn Sanctum', subtitle: 'Upper Rest Alcove · Floor 5 Wind-Lift' },
+    { name: 'Sovereign Timber Gauntlet', subtitle: 'High Spire Trusses & Final Ascent' },
+    { name: 'Stag Crown Altar Arena', subtitle: 'Open Sky Summit · Floor 7 Boss Battleground' },
+  ],
+  tree: [
+    { name: 'Gnarled Root Threshold', subtitle: 'Moss Sanctuary Foyer & Spore Shortcut Bay' },
+    { name: 'Emerald Sap Gallery', subtitle: 'Living Bark Ribs & Briars' },
+    { name: 'Canopy Moss Sanctuary', subtitle: 'Mid-Trunk Rest Grove · Floor 3 Wind-Lift' },
+    { name: 'Briar & Bough Walkways', subtitle: 'Tapered Waist & Snaring Tangles' },
+    { name: 'Heartwood Sanctum', subtitle: 'Upper Canopy Rest Terrace · Floor 5 Wind-Lift' },
+    { name: 'Elder Crown Ascent', subtitle: 'Great Bough Vaults & Final Climb' },
+    { name: 'Sky Canopy Altar Arena', subtitle: 'Living Crown Summit · Floor 7 Boss Battleground' },
+  ],
+  golem: [
+    { name: 'Obsidian Pylon Gatehouse', subtitle: 'Fortified Basalt Foyer & Solar Shortcut Bay' },
+    { name: 'Sunstone Colonnade Hall', subtitle: 'Monolith Columns & Saw-Rail Floor' },
+    { name: 'Solar Conduit Sanctuary', subtitle: 'Ziggurat Tier II Rest Vault · Floor 3 Wind-Lift' },
+    { name: 'Suspended Basalt Bridges', subtitle: 'Gilded Balconies & Laser Sweepers' },
+    { name: 'Gilded Forge Sanctum', subtitle: 'Ziggurat Tier III Rest Landing · Floor 5 Wind-Lift' },
+    { name: 'Apex Monolith Gauntlet', subtitle: 'High Ziggurat Core & Final Ascent' },
+    { name: 'Solar Forge Altar Crown', subtitle: 'Obelisk Summit · Floor 7 Boss Battleground' },
+  ],
+};
+
+export function getTowerFloorTheme(bossId: BossType, floorNum: number): TowerFloorTheme {
+  const list = TOWER_FLOOR_THEMES[bossId];
+  const idx = Math.max(0, Math.min(list.length - 1, floorNum - 1));
+  return list[idx];
+}
+
+export interface TowerRestLanding {
+  floor: number;
+  x: number;
+  y: number;
+  z: number;
+  lx: number;
+  lz: number;
+}
+
+export function getTowerRestLanding(
+  altar: BossAltarInfo,
+  floorNum: number,
+): TowerRestLanding {
+  const clampedFloor = Math.max(1, Math.min(TOWER_FLOORS, floorNum));
+  const fIdx = clampedFloor - 1;
+  const walkY = getTowerBaseY(altar) + fIdx * TOWER_FLOOR_HEIGHT + TOWER_SLAB_THICKNESS;
+  const holes = getTowerFloorShaftHoles(altar.id);
+
+  let lx = 0;
+  let lz = 0;
+
+  if (clampedFloor === 1) {
+    if (altar.id === 'golem') {
+      lx = -21.0;
+      lz = 0.0;
+    } else if (altar.id === 'deer') {
+      lx = 0.0;
+      lz = -44.5;
+    } else {
+      lx = 0.0;
+      lz = 44.5;
+    }
+  } else if (clampedFloor === TOWER_FLOORS) {
+    const roofHole = holes[5];
+    if (altar.id === 'golem') {
+      lx = -18.5;
+      lz = -19.5;
+    } else if (altar.id === 'deer') {
+      lx = roofHole.cx - 12.0;
+      lz = roofHole.cz + 6.0;
+    } else {
+      lx = -14.5;
+      lz = -26.0;
+    }
+  } else {
+    const dropHole = holes[fIdx - 1];
+    const ascendHole = holes[fIdx];
+    const wallExtent = getTowerTierWallExtent(altar.id, fIdx) - 5.2;
+    const isSq = isTowerSquare(altar.id);
+
+    const offsets: Array<[number, number]> = [
+      [-dropHole.hw - 5.0, 0],
+      [dropHole.hw + 5.0, 0],
+      [0, -dropHole.hd - 5.0],
+      [0, dropHole.hd + 5.0],
+      [-dropHole.hw - 4.2, -dropHole.hd - 4.2],
+      [dropHole.hw + 4.2, dropHole.hd + 4.2],
+    ];
+
+    let chosen: [number, number] | null = null;
+    for (const [ox, oz] of offsets) {
+      const cx = dropHole.cx + ox;
+      const cz = dropHole.cz + oz;
+      if (isSq) {
+        if (Math.abs(cx) > wallExtent || Math.abs(cz) > wallExtent) continue;
+        if (
+          Math.abs(Math.abs(cx) - 10.5) < 4.5 &&
+          Math.abs(Math.abs(cz) - 10.5) < 4.5
+        ) {
+          continue;
+        }
+      } else {
+        if (Math.hypot(cx, cz) > wallExtent) continue;
+        let hitPillar = false;
+        for (let p = 0; p < 8; p++) {
+          const pa = p * (Math.PI * 0.25) + 0.15;
+          if (Math.hypot(cx - Math.sin(pa) * 21.0, cz - Math.cos(pa) * 21.0) < 4.6) {
+            hitPillar = true;
+            break;
+          }
+        }
+        if (hitPillar) continue;
+      }
+      if (isNearShaftHole(cx, cz, ascendHole, 5.2)) continue;
+      chosen = [cx, cz];
+      break;
+    }
+
+    if (chosen) {
+      lx = chosen[0];
+      lz = chosen[1];
+    } else {
+      lx = dropHole.cx * 0.55;
+      lz = dropHole.cz * 0.55;
+    }
+  }
+
+  return {
+    floor: clampedFloor,
+    x: altar.x + lx,
+    y: walkY,
+    z: altar.z + lz,
+    lx,
+    lz,
+  };
+}
+
+export interface TowerWindLiftSpot {
+  id: string;
+  bossType: BossType;
+  towerName: string;
+  accentHex: string;
+  sourceFloor: number;
+  targetFloor: 3 | 5 | 7;
+  x: number;
+  y: number;
+  z: number;
+  lx: number;
+  lz: number;
+}
+
+export function getTowerWindLiftSpots(altar: BossAltarInfo): TowerWindLiftSpot[] {
+  const f1 = getTowerRestLanding(altar, 1);
+  const f3 = getTowerRestLanding(altar, 3);
+  const f5 = getTowerRestLanding(altar, 5);
+  const makeSpot = (
+    sourceFloor: number,
+    targetFloor: 3 | 5 | 7,
+    y: number,
+    lx: number,
+    lz: number,
+  ): TowerWindLiftSpot => ({
+    id: `${altar.id}:f${sourceFloor}->f${targetFloor}`,
+    bossType: altar.id,
+    towerName: `${altar.bossName} Tower`,
+    accentHex: altar.accentHex,
+    sourceFloor,
+    targetFloor,
+    x: altar.x + lx,
+    y,
+    z: altar.z + lz,
+    lx,
+    lz,
+  });
+
+  if (altar.id === 'golem') {
+    return [
+      makeSpot(1, 3, f1.y, f1.lx + 2.8, f1.lz - 5.2),
+      makeSpot(1, 5, f1.y, f1.lx + 4.5, f1.lz),
+      makeSpot(1, 7, f1.y, f1.lx + 2.8, f1.lz + 5.2),
+      makeSpot(3, 5, f3.y, f3.lx - 2.2, f3.lz + 2.8),
+      makeSpot(3, 7, f3.y, f3.lx + 2.4, f3.lz + 2.8),
+      makeSpot(5, 7, f5.y, f5.lx, f5.lz + 3.2),
+    ];
+  }
+  if (altar.id === 'deer') {
+    return [
+      makeSpot(1, 3, f1.y, f1.lx - 5.2, f1.lz + 2.8),
+      makeSpot(1, 5, f1.y, f1.lx, f1.lz + 4.5),
+      makeSpot(1, 7, f1.y, f1.lx + 5.2, f1.lz + 2.8),
+      makeSpot(3, 5, f3.y, f3.lx - 2.6, f3.lz + 2.6),
+      makeSpot(3, 7, f3.y, f3.lx + 2.6, f3.lz + 2.6),
+      makeSpot(5, 7, f5.y, f5.lx, f5.lz + 3.2),
+    ];
+  }
+  // Tree tower (gate at +Z)
+  return [
+    makeSpot(1, 3, f1.y, f1.lx - 5.2, f1.lz - 2.8),
+    makeSpot(1, 5, f1.y, f1.lx, f1.lz - 4.5),
+    makeSpot(1, 7, f1.y, f1.lx + 5.2, f1.lz - 2.8),
+    makeSpot(3, 5, f3.y, f3.lx - 2.6, f3.lz - 2.6),
+    makeSpot(3, 7, f3.y, f3.lx + 2.6, f3.lz - 2.6),
+    makeSpot(5, 7, f5.y, f5.lx, f5.lz - 3.2),
+  ];
+}
 
 export function getTowerFloorShaftHoles(bossId: BossType): TowerShaftHole[] {
   if (isTowerSquare(bossId)) return SQUARE_SHAFT_HOLES;
@@ -532,24 +768,28 @@ export function getTowerFloorChestSpots(
   const holes = getTowerFloorShaftHoles(altar.id);
   const dropHole = floorIdx > 0 ? holes[floorIdx - 1] : null;
   const ascendHole = floorIdx < holes.length ? holes[floorIdx] : null;
+  const restLanding = getTowerRestLanding(altar, floorIdx + 1);
 
   if (isTowerSquare(altar.id)) {
+    const innerLimit = getTowerTierWallExtent(altar.id, floorIdx) - 4.2;
     const candidates: Array<[number, number, number]> = [
-      [-23.5, -23.5, Math.PI * 0.25],
-      [23.5, -23.5, -Math.PI * 0.25],
-      [23.5, 23.5, -Math.PI * 0.75],
-      [-23.5, 23.5, Math.PI * 0.75],
-      [0, -23.5, 0],
-      [0, 23.5, Math.PI],
-      [23.5, 0, -Math.PI * 0.5],
-      [-18.5, -18.5, Math.PI * 0.25],
-      [18.5, 18.5, -Math.PI * 0.75],
+      [-19.5, -19.5, Math.PI * 0.25],
+      [19.5, -19.5, -Math.PI * 0.25],
+      [19.5, 19.5, -Math.PI * 0.75],
+      [-19.5, 19.5, Math.PI * 0.75],
+      [0, -19.5, 0],
+      [0, 19.5, Math.PI],
+      [19.5, 0, -Math.PI * 0.5],
+      [-17.5, 17.5, Math.PI * 0.75],
+      [17.5, -17.5, -Math.PI * 0.25],
     ];
     const valid = candidates.filter(([lx, lz]) => {
+      if (Math.abs(lx) > innerLimit || Math.abs(lz) > innerLimit) return false;
       if (isNearShaftHole(lx, lz, dropHole, 4.0)) return false;
-      if (isNearShaftHole(lx, lz, ascendHole, 9.0)) return false;
+      if (isNearShaftHole(lx, lz, ascendHole, 8.8)) return false;
+      if (Math.hypot(lx - restLanding.lx, lz - restLanding.lz) < 7.5) return false;
       // Avoid ground floor west entry corridor
-      if (floorIdx === 0 && lx < -16 && Math.abs(lz) < 8) return false;
+      if (floorIdx === 0 && lx < -15 && Math.abs(lz) < 8) return false;
       // Avoid 4 structural pillars at (±10.5, ±10.5)
       if (
         Math.abs(Math.abs(lx) - 10.5) < 4.5 &&
@@ -569,17 +809,18 @@ export function getTowerFloorChestSpots(
         lz,
         rotY,
         pedestalHeight,
-        isInner: Math.hypot(lx, lz) < 20,
+        isInner: Math.hypot(lx, lz) < 18,
       });
     }
   } else {
     const segAng = (Math.PI * 2) / 16;
     const gateSegIdx = altar.id === 'deer' ? 8 : 0;
     const gateAng = gateSegIdx * segAng;
+    const outerChestR = Math.min(41.5, getTowerTierWallExtent(altar.id, floorIdx) - 5.2);
 
     const candidateRings: Array<{ rad: number; isInner: boolean }> = [
-      { rad: 30.0, isInner: true },
-      { rad: 46.5, isInner: false },
+      { rad: 29.5, isInner: true },
+      { rad: outerChestR, isInner: false },
     ];
 
     for (const ring of candidateRings) {
@@ -591,11 +832,12 @@ export function getTowerFloorChestSpots(
         const lz = Math.cos(ang) * ring.rad;
 
         if (isNearShaftHole(lx, lz, dropHole, 4.2)) continue;
-        if (isNearShaftHole(lx, lz, ascendHole, 9.2)) continue;
+        if (isNearShaftHole(lx, lz, ascendHole, 9.0)) continue;
+        if (Math.hypot(lx - restLanding.lx, lz - restLanding.lz) < 8.0) continue;
         if (
           floorIdx === 0 &&
           !ring.isInner &&
-          Math.hypot(lx - Math.sin(gateAng) * 48, lz - Math.cos(gateAng) * 48) < 12
+          Math.hypot(lx - Math.sin(gateAng) * 48, lz - Math.cos(gateAng) * 48) < 13
         ) {
           continue;
         }

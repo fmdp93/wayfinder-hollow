@@ -60,6 +60,8 @@ export interface GameSettings {
   fov: number;
   shadowsEnabled: boolean;
   audioVolume: number;
+  musicVolume: number;
+  musicEnabled: boolean;
   muted: boolean;
 }
 
@@ -279,6 +281,12 @@ export interface MeteorComputedStats {
 
 export type UnlockedSkills = Record<SkillId, boolean>;
 
+export type SkillUpgradePatternStep =
+  | { skill: 'fireball'; key: FireballUpgradeKey }
+  | { skill: 'ivory_arrow'; key: IvoryArrowUpgradeKey }
+  | { skill: 'wooden_shuriken'; key: WoodenShurikenUpgradeKey }
+  | { skill: 'meteor'; key: MeteorUpgradeKey };
+
 export type BuildCategory = 'structural' | 'utilities' | 'totems';
 
 export type BuildPieceKind =
@@ -479,6 +487,7 @@ export interface InteractableTarget {
     | 'bed'
     | 'lamp_post'
     | 'treasure_chest'
+    | 'wind_lift'
     | 'structure';
   label: string;
   sublabel: string;
@@ -507,10 +516,14 @@ export interface ChestLootNotice {
 export interface ActiveTowerHud {
   bossType: BossType;
   towerName: string;
+  difficultyTier: 1 | 2 | 3;
+  difficultyLabel: string;
   floor: number;
   totalFloors: number;
   challengeName: string;
   accentHex: string;
+  isInRestLanding: boolean;
+  unlockedShortcutFloor: number;
 }
 
 export interface DayTimeInfo {
@@ -538,7 +551,13 @@ export type TowerTrapKind =
   | 'rotating'
   | 'pusher'
   | 'falling_object'
-  | 'gullets';
+  | 'gullets'
+  | 'pendulum_blade'
+  | 'frost_vent'
+  | 'poison_spore'
+  | 'thorny_snare'
+  | 'saw_blade'
+  | 'laser_sweeper';
 
 export interface BossFloorCheckpoint {
   bossType: BossType;
@@ -570,6 +589,7 @@ export interface GameHUDState {
   activeBoss: ActiveBossHud | null;
   bossesDefeated: Record<BossType, number>;
   activeTower: ActiveTowerHud | null;
+  towerShortcuts: Record<BossType, number>;
   // Building, Storage & Defense Totems
   selectedBuildKind: BuildPieceKind | null;
   buildCanPlace: boolean;
@@ -646,6 +666,8 @@ export interface GameHUDState {
   isPaused: boolean;
   elapsedSeconds: number;
   threatLevel: number;
+  autoLearnSkills: boolean;
+  skillPatternLabels: string[];
   unlockedSkills: UnlockedSkills;
   fireballUpgrades: FireballUpgrades;
   fireballStats: FireballComputedStats;

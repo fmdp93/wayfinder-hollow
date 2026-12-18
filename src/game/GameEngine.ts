@@ -28,6 +28,7 @@ import {
   RESOURCE_ITEMS,
 } from './items';
 import { createMaterialPalette, MaterialPalette } from './materials';
+import { BackgroundMusic } from './music';
 import { PetManager } from './pets';
 import {
   computeTomeBonuses,
@@ -39,6 +40,7 @@ import {
   getPetDef,
   getTomeDef,
   getTomeUpgradeCost,
+  MAX_LIFESTEAL_RANK,
   PET_DEFS,
   QUEST_DEFS,
   SHOP_SUPPLIES,
@@ -57,9 +59,14 @@ import {
   DESERT_CHECKPOINTS,
   TOWER_FLOORS,
   TOWER_FLOOR_HEIGHT,
+  TOWER_REST_LANDING_RADIUS,
+  TowerWindLiftSpot,
   getTowerAtPoint,
   getTowerBaseY,
+  getTowerFloorTheme,
+  getTowerRestLanding,
   getTowerRooftopY,
+  getTowerWindLiftSpots,
   groundHeightAt,
   isInDesertRiverHazard,
   MERCHANT_INFO,
@@ -102,6 +109,7 @@ import {
   QuestHudEntry,
   QuestNpcInfo,
   StatKey,
+  SkillUpgradePatternStep,
   TimeOfDay,
   TomeKey,
   TomeLevels,
@@ -114,6 +122,7 @@ import {
   WorldBannerNotice,
   WorldCollider,
 } from './types';
+import { getTowerDifficultyInfo } from './towers';
 import { buildWorld, WorldAssets } from './world';
 import type { SerializedStructure } from './building';
 
@@ -289,6 +298,7 @@ export interface GameEngineCallbacks {
 
 const SAVE_STORAGE_KEY = 'wayfinder_save_v1';
 const HOTKEYS_STORAGE_KEY = 'wayfinder_hotkeys_v1';
+const SETTINGS_STORAGE_KEY = 'wayfinder_settings_v1';
 
 export class GameEngine {
   private container: HTMLElement;
@@ -313,6 +323,7 @@ export class GameEngine {
   private petManager: PetManager;
   private chestManager: WorldChestManager;
   private sound = new SoundEffects();
+  private music = new BackgroundMusic();
 
   private sunLight: THREE.DirectionalLight;
   private hemiLight: THREE.HemisphereLight;
@@ -426,6 +437,9 @@ export class GameEngine {
     damage: 1,
     critChance: 1,
   };
+  private autoLearnSkills = false;
+  private skillUpgradePattern: SkillUpgradePatternStep[] = [];
+  private autoLearnCursor = 0;
   private enemiesDefeated = 0;
   private bossesDefeated: Record<BossType, number> = {
     tree: 0,
@@ -475,6 +489,8 @@ export class GameEngine {
     fov: 58,
     shadowsEnabled: true,
     audioVolume: 1.0,
+    musicVolume: 0.55,
+    musicEnabled: true,
     muted: false,
   };
 
@@ -489,6 +505,7 @@ export class GameEngine {
 
   // NPC Tomes, Pets & Playable Characters
   private tomeLevels: TomeLevels = { ...DEFAULT_TOME_LEVELS };
+  private lifestealHealPool = 0;
   private ownedPets: Record<PetId, boolean> = {
     tiger: false,
     dog: false,
@@ -525,7 +542,7 @@ export class GameEngine {
   private questClaimed: Record<string, boolean> = {};
   private desertCheckpointIndex = 0;
   private bossFloorCheckpoint: BossFloorCheckpoint | null = null;
-  private activeTowerFloorKey: string | null = null;
+  private towerShortcuts: Record<BossType, number> = { deer: 0, tree: 0, golem: 0 };
   private lastCheckpointFloorKey: string | null = null;
   private hotkeyBindings: HotkeyBindings = { ...DEFAULT_HOTKEY_BINDINGS };
 
@@ -553,6 +570,8 @@ export class GameEngine {
     }
     this.isSoftwareGl = detectSoftwareWebGL();
     this.settings.shadowsEnabled = !this.isSoftwareGl;
+    this.sound.setOnUnlock(() => this.music.unlock());
+    this.loadSettingsFromStorage();
 
     const width = container.clientWidth || window.innerWidth;
     const height = container.clientHeight || window.innerHeight;
@@ -642,14 +661,10 @@ export class GameEngine {
 
     this.playerPos.y = groundHeightAt(this.playerPos.x, this.playerPos.z);
     this.loadGameFromStorage();
+    this.world.syncTowerShortcuts(this.towerShortcuts);
     const initTower = this.getActiveTowerHud();
     if (initTower) {
-      const k = `${initTower.bossType}:${initTower.floor}`;
-      this.activeTowerFloorKey = k;
-      this.lastCheckpointFloorKey = k;
-      if (initTower.floor >= 1 && initTower.floor <= 6) {
-        this.world.randomizeTowerFloorTraps(initTower.bossType, initTower.floor);
-      }
+      this.lastCheckpointFloorKey = `${initTower.bossType}:${initTower.floor}`;
     }
     if (this.activePetId && this.ownedPets[this.activePetId]) {
       this.petManager.setActivePet(this.activePetId, this.playerPos);
@@ -912,9 +927,68 @@ export class GameEngine {
     this.pushHudState();
   }
 
+  private loadSettingsFromStorage(): void {
+    try {
+      const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+      if (!raw) {
+        this.syncAudioSettings();
+        return;
+      }
+      const parsed = JSON.parse(raw) as Partial<GameSettings>;
+      this.settings = {
+        ...this.settings,
+        ...(typeof parsed.mouseSensitivity === 'number'
+          ? { mouseSensitivity: parsed.mouseSensitivity }
+          : {}),
+        ...(typeof parsed.fov === 'number' ? { fov: parsed.fov } : {}),
+        ...(typeof parsed.audioVolume === 'number'
+          ? { audioVolume: parsed.audioVolume }
+          : {}),
+        ...(typeof parsed.musicVolume === 'number'
+          ? { musicVolume: parsed.musicVolume }
+          : {}),
+        ...(typeof parsed.musicEnabled === 'boolean'
+          ? { musicEnabled: parsed.musicEnabled }
+          : {}),
+        ...(typeof parsed.muted === 'boolean' ? { muted: parsed.muted } : {}),
+      };
+      this.syncAudioSettings();
+    } catch {
+      this.syncAudioSettings();
+    }
+  }
+
+  private saveSettingsToStorage(): void {
+    try {
+      localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(this.settings));
+    } catch {
+      // Ignore quota errors
+    }
+  }
+
+  private syncAudioSettings(): void {
+    this.sound.setVolume(this.settings.audioVolume);
+    this.sound.setMuted(this.settings.muted);
+    this.music.setMasterVolume(this.settings.audioVolume);
+    this.music.setMusicVolume(this.settings.musicVolume);
+    this.music.setMusicEnabled(this.settings.musicEnabled);
+    this.music.setMuted(this.settings.muted);
+  }
+
   public setMuted(muted: boolean): void {
     this.settings = { ...this.settings, muted };
-    this.sound.setMuted(muted);
+    this.syncAudioSettings();
+    this.saveSettingsToStorage();
+    this.pushHudState();
+  }
+
+  public toggleMusic(): void {
+    const nextEnabled = !this.settings.musicEnabled;
+    this.settings = { ...this.settings, musicEnabled: nextEnabled };
+    this.sound.unlock();
+    this.music.unlock();
+    this.syncAudioSettings();
+    this.saveSettingsToStorage();
     this.pushHudState();
   }
 
@@ -937,11 +1011,9 @@ export class GameEngine {
 
   public updateSettings(partial: Partial<GameSettings>): void {
     this.settings = { ...this.settings, ...partial };
-    if (partial.audioVolume !== undefined) {
-      this.sound.setVolume(partial.audioVolume);
-    }
-    if (partial.muted !== undefined) {
-      this.sound.setMuted(partial.muted);
+    this.syncAudioSettings();
+    if (partial.musicEnabled || (partial.musicVolume !== undefined && partial.musicVolume > 0)) {
+      this.music.unlock();
     }
     if (partial.fov !== undefined) {
       this.camera.fov = partial.fov;
@@ -953,6 +1025,7 @@ export class GameEngine {
       this.sunLight.castShadow = enabled;
       this.renderer.shadowMap.needsUpdate = true;
     }
+    this.saveSettingsToStorage();
     this.pushHudState();
   }
 
@@ -1101,6 +1174,7 @@ export class GameEngine {
       this.expToNext = this.computeExpToNextForLevel(this.level);
       this.applyPassiveLevelStatGrowth(count);
       this.hp = this.maxHp;
+      this.runAutoLearnPass(false);
       this.pushHudState();
       return {
         ok: true,
@@ -1195,7 +1269,11 @@ export class GameEngine {
     this.ivoryArrowUpgrades = { quantity: 1, critChance: 1, size: 1, critDamage: 1 };
     this.woodenShurikenUpgrades = { quantity: 1, bounce: 1, damage: 1 };
     this.meteorUpgrades = { quantity: 1, size: 1, damage: 1, critChance: 1 };
+    this.autoLearnSkills = false;
+    this.skillUpgradePattern = [];
+    this.autoLearnCursor = 0;
     this.tomeLevels = { ...DEFAULT_TOME_LEVELS };
+    this.lifestealHealPool = 0;
     this.enemiesDefeated = 0;
     this.bossesDefeated = { tree: 0, deer: 0, golem: 0 };
     this.bossLastSummonDay = { tree: 0, deer: 0, golem: 0 };
@@ -1228,7 +1306,8 @@ export class GameEngine {
     this.buildingManager.clearAll();
     this.chestManager.setWorldNumber(1);
     this.bossFloorCheckpoint = null;
-    this.activeTowerFloorKey = null;
+    this.towerShortcuts = { deer: 0, tree: 0, golem: 0 };
+    this.world.syncTowerShortcuts(this.towerShortcuts);
     this.lastCheckpointFloorKey = null;
     this.isPaused = false;
     this.resetPlayer();
@@ -1259,7 +1338,6 @@ export class GameEngine {
     this.currentWalkSpeedMult = 1;
     this.airJumpsRemaining = Math.min(3, this.getItemCount('jump_feather'));
     this.desertCheckpointIndex = 0;
-    this.activeTowerFloorKey = null;
     this.lastCheckpointFloorKey = null;
     this.world.setActiveDesertCheckpoint(0);
     this.world.restoreAllHarvestNodes();
@@ -1293,12 +1371,7 @@ export class GameEngine {
     if (cpFloor >= TOWER_FLOORS) {
       this.bossLastSummonDay[cp.bossType] = 0;
     }
-    if (cpFloor >= 2 && cpFloor <= 6) {
-      this.world.randomizeTowerFloorTraps(cp.bossType, cpFloor);
-    }
-    const key = `${cp.bossType}:${cpFloor}`;
-    this.activeTowerFloorKey = key;
-    this.lastCheckpointFloorKey = key;
+    this.lastCheckpointFloorKey = `${cp.bossType}:${cpFloor}`;
     this.updateSkyAndLighting();
     this.prevIsNight = this.getDayTimeInfo().isNight;
     this.sound.playCollect(2);
@@ -2076,12 +2149,16 @@ export class GameEngine {
         questClaimed: this.questClaimed,
         desertCheckpointIndex: this.desertCheckpointIndex,
         bossFloorCheckpoint: this.bossFloorCheckpoint,
+        towerShortcuts: this.towerShortcuts,
         gameMode: this.gameMode,
         difficulty: this.difficulty,
         ownedPets: this.ownedPets,
         activePetId: this.activePetId,
         worldNumber: this.buildingManager.getWorldNumber(),
         openedChestIds: this.chestManager.exportOpenedIds(),
+        autoLearnSkills: this.autoLearnSkills,
+        skillUpgradePattern: this.skillUpgradePattern,
+        autoLearnCursor: this.autoLearnCursor,
       };
       localStorage.setItem(SAVE_STORAGE_KEY, JSON.stringify(payload));
     } catch {
@@ -2126,12 +2203,16 @@ export class GameEngine {
         questClaimed?: Record<string, boolean>;
         desertCheckpointIndex?: number;
         bossFloorCheckpoint?: BossFloorCheckpoint | null;
+        towerShortcuts?: Partial<Record<BossType, number>>;
         gameMode?: GameMode;
         difficulty?: DifficultyLevel;
         ownedPets?: Partial<Record<PetId, boolean>>;
         activePetId?: PetId | null;
         worldNumber?: number;
         openedChestIds?: number[];
+        autoLearnSkills?: boolean;
+        skillUpgradePattern?: SkillUpgradePatternStep[];
+        autoLearnCursor?: number;
       };
       if (typeof p.worldNumber === 'number') {
         this.buildingManager.setWorldNumber(p.worldNumber);
@@ -2193,6 +2274,33 @@ export class GameEngine {
       }
       if (excessQuantityPoints > 0) {
         this.skillPoints += excessQuantityPoints;
+      }
+      if (typeof p.autoLearnSkills === 'boolean') {
+        this.autoLearnSkills = p.autoLearnSkills;
+      }
+      if (Array.isArray(p.skillUpgradePattern)) {
+        this.skillUpgradePattern = p.skillUpgradePattern.filter(
+          (step): step is SkillUpgradePatternStep =>
+            Boolean(step) &&
+            typeof step === 'object' &&
+            ((step.skill === 'fireball' &&
+              (step.key === 'quantity' || step.key === 'damage' || step.key === 'size')) ||
+              (step.skill === 'ivory_arrow' &&
+                (step.key === 'quantity' ||
+                  step.key === 'critChance' ||
+                  step.key === 'size' ||
+                  step.key === 'critDamage')) ||
+              (step.skill === 'wooden_shuriken' &&
+                (step.key === 'quantity' || step.key === 'bounce' || step.key === 'damage')) ||
+              (step.skill === 'meteor' &&
+                (step.key === 'quantity' ||
+                  step.key === 'size' ||
+                  step.key === 'damage' ||
+                  step.key === 'critChance'))),
+        );
+      }
+      if (typeof p.autoLearnCursor === 'number' && Number.isFinite(p.autoLearnCursor)) {
+        this.autoLearnCursor = Math.max(0, Math.floor(p.autoLearnCursor));
       }
       if (p.tomeLevels) this.tomeLevels = { ...p.tomeLevels };
       if (p.unlockedCharacters) {
@@ -2308,6 +2416,13 @@ export class GameEngine {
               : TOWER_FLOORS,
         };
       }
+      if (p.towerShortcuts) {
+        this.towerShortcuts = {
+          deer: Number(p.towerShortcuts.deer) || 0,
+          tree: Number(p.towerShortcuts.tree) || 0,
+          golem: Number(p.towerShortcuts.golem) || 0,
+        };
+      }
       if (p.gameMode) this.gameMode = p.gameMode;
       if (p.difficulty) this.difficulty = p.difficulty;
       if (p.ownedPets) {
@@ -2416,6 +2531,9 @@ export class GameEngine {
   }
 
   public buyTomeUpgrade(key: TomeKey): boolean {
+    if (key === 'lifesteal' && this.tomeLevels.lifesteal >= MAX_LIFESTEAL_RANK) {
+      return false;
+    }
     const def = getTomeDef(key);
     const cost = getTomeUpgradeCost(def, this.tomeLevels[key]);
     if (this.coins < cost) return false;
@@ -2705,6 +2823,72 @@ export class GameEngine {
     return null;
   }
 
+  private getNearbyWindLift(): {
+    altar: BossAltarInfo;
+    spot: TowerWindLiftSpot;
+    unlocked: boolean;
+  } | null {
+    const tower = this.getActiveTowerHud();
+    if (!tower) return null;
+    const altar = BOSS_ALTARS.find((a) => a.id === tower.bossType);
+    if (!altar) return null;
+    const spots = getTowerWindLiftSpots(altar);
+    let best: { altar: BossAltarInfo; spot: TowerWindLiftSpot; unlocked: boolean } | null = null;
+    let bestDist = 3.6;
+    for (const spot of spots) {
+      if (spot.sourceFloor !== tower.floor) continue;
+      if (Math.abs(this.playerPos.y - spot.y) > 2.8) continue;
+      const d = Math.hypot(this.playerPos.x - spot.x, this.playerPos.z - spot.z);
+      if (d <= bestDist) {
+        bestDist = d;
+        best = {
+          altar,
+          spot,
+          unlocked: this.towerShortcuts[altar.id] >= spot.targetFloor,
+        };
+      }
+    }
+    return best;
+  }
+
+  public useNearbyWindLift(): boolean {
+    const match = this.getNearbyWindLift();
+    if (!match || this.hp <= 0) return false;
+    if (!match.unlocked) {
+      this.triggerWorldBanner(
+        `Wind-Lift Locked (Floor ${match.spot.targetFloor})`,
+        `Reach Floor ${match.spot.targetFloor} of ${match.spot.towerName} once to awaken this Wind-Lift.`,
+        'checkpoint',
+      );
+      return false;
+    }
+    const dest = getTowerRestLanding(match.altar, match.spot.targetFloor);
+    this.playerPos.set(dest.x, dest.y + 0.35, dest.z);
+    this.playerVel.set(0, 5.5, 0);
+    this.isGrounded = false;
+    this.invulnTimer = 1.25;
+    this.lastCheckpointFloorKey = `${match.altar.id}:${match.spot.targetFloor}`;
+    this.bossFloorCheckpoint = {
+      bossType: match.altar.id,
+      towerName: match.spot.towerName,
+      floor: match.spot.targetFloor,
+      x: dest.x,
+      y: dest.y + 0.35,
+      z: dest.z,
+    };
+    this.saveGameToStorage();
+    this.sound.unlock();
+    this.sound.playLevelUp();
+    this.spawnDustBurst(this.playerPos, 18);
+    this.triggerWorldBanner(
+      `Wind-Lift Ascent · Floor ${match.spot.targetFloor}`,
+      `Soared to ${match.spot.towerName} Floor ${match.spot.targetFloor} Rest Landing.`,
+      'checkpoint',
+    );
+    this.pushHudState();
+    return true;
+  }
+
   private getActiveTowerHud(): ActiveTowerHud | null {
     const altar = getTowerAtPoint(this.playerPos.x, this.playerPos.z, 3.0);
     if (!altar) return null;
@@ -2713,22 +2897,24 @@ export class GameEngine {
     if (this.playerPos.y < baseY - 1.5 || this.playerPos.y > roofY + 8.0) return null;
     const heightAboveBase = Math.max(0, this.playerPos.y - baseY);
     const floor = Math.min(TOWER_FLOORS, Math.floor(heightAboveBase / TOWER_FLOOR_HEIGHT) + 1);
-    const challenges = [
-      'Floor 1 · Pure Trap Gatehouse & Branching Climb',
-      'Floor 2 · Pure Trap Arena & Shifting Paths',
-      'Floor 3 · Hazard Gauntlet & Dual Ascent',
-      'Floor 4 · Gauntlet Ledges & Cross-Bridge',
-      'Floor 5 · Moving Rune Platforms & Traps',
-      'Floor 6 · Royal Pure-Trap Sanctum Climb',
-      'Floor 7 · Rooftop Boss Altar Arena',
-    ];
+    const theme = getTowerFloorTheme(altar.id, floor);
+    const rest = getTowerRestLanding(altar, floor);
+    const isInRestLanding =
+      Math.hypot(this.playerPos.x - rest.x, this.playerPos.z - rest.z) <=
+        TOWER_REST_LANDING_RADIUS &&
+      Math.abs(this.playerPos.y - rest.y) <= 2.6;
+    const difficultyInfo = getTowerDifficultyInfo(altar.id);
     return {
       bossType: altar.id,
       towerName: `${altar.bossName} Tower`,
       floor,
       totalFloors: TOWER_FLOORS,
-      challengeName: challenges[floor - 1] ?? 'Tower Chamber',
+      challengeName: `${theme.name} · ${theme.subtitle}`,
       accentHex: altar.accentHex,
+      difficultyTier: difficultyInfo.tier,
+      difficultyLabel: difficultyInfo.label,
+      isInRestLanding,
+      unlockedShortcutFloor: this.towerShortcuts[altar.id] ?? 0,
     };
   }
 
@@ -2815,6 +3001,7 @@ export class GameEngine {
       // Bonus skill point & EXP when defeating a boss whose skill is already unlocked
       this.skillPoints += 1;
       this.grantExp(80);
+      this.runAutoLearnPass(false);
     }
 
     // Unlock Wild Warden character once all 3 biome bosses have been defeated
@@ -2906,72 +3093,264 @@ export class GameEngine {
     this.pushHudState();
   }
 
-  public upgradeFireball(upgrade: FireballUpgradeKey): void {
-    if (this.skillPoints <= 0) return;
+  private recordSkillPatternStep(step: SkillUpgradePatternStep): void {
+    this.skillUpgradePattern.push(step);
+    if (this.skillUpgradePattern.length > 24) {
+      this.skillUpgradePattern.shift();
+    }
+    this.autoLearnCursor = 0;
+  }
+
+  private seedPatternFromExistingUpgrades(): void {
+    const pools: SkillUpgradePatternStep[][] = [];
+
+    const fbSteps: SkillUpgradePatternStep[] = [];
+    (['damage', 'quantity', 'size'] as FireballUpgradeKey[]).forEach((key) => {
+      const extra = Math.max(0, this.fireballUpgrades[key] - 1);
+      for (let i = 0; i < extra; i++) fbSteps.push({ skill: 'fireball', key });
+    });
+    if (fbSteps.length > 0) pools.push(fbSteps);
+
+    if (this.unlockedSkills.ivory_arrow) {
+      const iaSteps: SkillUpgradePatternStep[] = [];
+      (['critChance', 'critDamage', 'quantity', 'size'] as IvoryArrowUpgradeKey[]).forEach(
+        (key) => {
+          const extra = Math.max(0, this.ivoryArrowUpgrades[key] - 1);
+          for (let i = 0; i < extra; i++) iaSteps.push({ skill: 'ivory_arrow', key });
+        },
+      );
+      if (iaSteps.length > 0) pools.push(iaSteps);
+    }
+
+    if (this.unlockedSkills.wooden_shuriken) {
+      const wsSteps: SkillUpgradePatternStep[] = [];
+      (['damage', 'bounce', 'quantity'] as WoodenShurikenUpgradeKey[]).forEach((key) => {
+        const extra = Math.max(0, this.woodenShurikenUpgrades[key] - 1);
+        for (let i = 0; i < extra; i++) wsSteps.push({ skill: 'wooden_shuriken', key });
+      });
+      if (wsSteps.length > 0) pools.push(wsSteps);
+    }
+
+    if (this.unlockedSkills.meteor) {
+      const mtSteps: SkillUpgradePatternStep[] = [];
+      (['damage', 'size', 'critChance', 'quantity'] as MeteorUpgradeKey[]).forEach(
+        (key) => {
+          const extra = Math.max(0, this.meteorUpgrades[key] - 1);
+          for (let i = 0; i < extra; i++) mtSteps.push({ skill: 'meteor', key });
+        },
+      );
+      if (mtSteps.length > 0) pools.push(mtSteps);
+    }
+
+    const seeded: SkillUpgradePatternStep[] = [];
+    let idx = 0;
+    while (seeded.length < 24) {
+      let added = false;
+      for (const pool of pools) {
+        if (idx < pool.length && seeded.length < 24) {
+          seeded.push(pool[idx]);
+          added = true;
+        }
+      }
+      if (!added) break;
+      idx++;
+    }
+    if (seeded.length > 0) {
+      this.skillUpgradePattern = seeded;
+      this.autoLearnCursor = 0;
+    }
+  }
+
+  private isSkillPatternStepEligible(step: SkillUpgradePatternStep): boolean {
+    if (step.skill === 'fireball') {
+      if (!this.unlockedSkills.fireball) return false;
+      return step.key !== 'quantity' || this.fireballUpgrades.quantity < MAX_SKILL_QUANTITY_LEVEL;
+    }
+    if (step.skill === 'ivory_arrow') {
+      if (!this.unlockedSkills.ivory_arrow) return false;
+      return step.key !== 'quantity' || this.ivoryArrowUpgrades.quantity < MAX_SKILL_QUANTITY_LEVEL;
+    }
+    if (step.skill === 'wooden_shuriken') {
+      if (!this.unlockedSkills.wooden_shuriken) return false;
+      return step.key !== 'quantity' || this.woodenShurikenUpgrades.quantity < MAX_SKILL_QUANTITY_LEVEL;
+    }
+    if (step.skill === 'meteor') {
+      if (!this.unlockedSkills.meteor) return false;
+      return step.key !== 'quantity' || this.meteorUpgrades.quantity < MAX_SKILL_QUANTITY_LEVEL;
+    }
+    return false;
+  }
+
+  private runAutoLearnPass(playSound = false): number {
+    if (!this.autoLearnSkills || this.skillPoints <= 0) return 0;
+    if (this.skillUpgradePattern.length === 0) {
+      this.seedPatternFromExistingUpgrades();
+    }
+    if (this.skillUpgradePattern.length === 0) return 0;
+
+    let spent = 0;
+    while (this.skillPoints > 0) {
+      const len = this.skillUpgradePattern.length;
+      let chosenIdx = -1;
+      for (let offset = 0; offset < len; offset++) {
+        const idx = (this.autoLearnCursor + offset) % len;
+        if (this.isSkillPatternStepEligible(this.skillUpgradePattern[idx])) {
+          chosenIdx = idx;
+          break;
+        }
+      }
+      if (chosenIdx === -1) break;
+
+      const step = this.skillUpgradePattern[chosenIdx];
+      let applied = false;
+      if (step.skill === 'fireball') {
+        applied = this.upgradeFireball(step.key, false);
+      } else if (step.skill === 'ivory_arrow') {
+        applied = this.upgradeIvoryArrow(step.key, false);
+      } else if (step.skill === 'wooden_shuriken') {
+        applied = this.upgradeWoodenShuriken(step.key, false);
+      } else if (step.skill === 'meteor') {
+        applied = this.upgradeMeteor(step.key, false);
+      }
+      if (!applied) break;
+      this.autoLearnCursor = (chosenIdx + 1) % len;
+      spent += 1;
+    }
+
+    if (spent > 0 && playSound) {
+      this.sound.unlock();
+      this.sound.playCollect(3);
+    }
+    return spent;
+  }
+
+  public setAutoLearnSkills(enabled: boolean): void {
+    this.autoLearnSkills = enabled;
+    if (enabled) {
+      if (this.skillUpgradePattern.length === 0) {
+        this.seedPatternFromExistingUpgrades();
+      }
+      this.runAutoLearnPass(true);
+    }
+    this.pushHudState();
+  }
+
+  private formatSkillPatternLabels(): string[] {
+    return this.skillUpgradePattern.map((step) => {
+      if (step.skill === 'fireball') {
+        return step.key === 'quantity'
+          ? 'Fireball · Qty'
+          : step.key === 'damage'
+            ? 'Fireball · Dmg'
+            : 'Fireball · Size';
+      }
+      if (step.skill === 'ivory_arrow') {
+        return step.key === 'quantity'
+          ? 'Arrow · Qty'
+          : step.key === 'critChance'
+            ? 'Arrow · Crit%'
+            : step.key === 'critDamage'
+              ? 'Arrow · CritDmg'
+              : 'Arrow · Size';
+      }
+      if (step.skill === 'wooden_shuriken') {
+        return step.key === 'quantity'
+          ? 'Shuriken · Qty'
+          : step.key === 'bounce'
+            ? 'Shuriken · Bounce'
+            : 'Shuriken · Dmg';
+      }
+      return step.key === 'quantity'
+        ? 'Meteor · Qty'
+        : step.key === 'size'
+          ? 'Meteor · Size'
+          : step.key === 'critChance'
+            ? 'Meteor · Crit%'
+            : 'Meteor · Dmg';
+    });
+  }
+
+  public upgradeFireball(upgrade: FireballUpgradeKey, recordPattern = true): boolean {
+    if (this.skillPoints <= 0) return false;
     if (
       upgrade === 'quantity' &&
       this.fireballUpgrades.quantity >= MAX_SKILL_QUANTITY_LEVEL
     ) {
-      return;
+      return false;
     }
     this.skillPoints -= 1;
     this.fireballUpgrades[upgrade] += 1;
     this.allocationHistory.push({ kind: 'fireball', key: upgrade });
-
-    this.sound.unlock();
-    this.sound.playCollect(3);
-    this.pushHudState();
+    if (recordPattern) {
+      this.recordSkillPatternStep({ skill: 'fireball', key: upgrade });
+      this.sound.unlock();
+      this.sound.playCollect(3);
+      this.pushHudState();
+    }
+    return true;
   }
 
-  public upgradeIvoryArrow(upgrade: IvoryArrowUpgradeKey): void {
-    if (!this.unlockedSkills.ivory_arrow || this.skillPoints <= 0) return;
+  public upgradeIvoryArrow(upgrade: IvoryArrowUpgradeKey, recordPattern = true): boolean {
+    if (!this.unlockedSkills.ivory_arrow || this.skillPoints <= 0) return false;
     if (
       upgrade === 'quantity' &&
       this.ivoryArrowUpgrades.quantity >= MAX_SKILL_QUANTITY_LEVEL
     ) {
-      return;
+      return false;
     }
     this.skillPoints -= 1;
     this.ivoryArrowUpgrades[upgrade] += 1;
     this.allocationHistory.push({ kind: 'ivory_arrow', key: upgrade });
-
-    this.sound.unlock();
-    this.sound.playCollect(3);
-    this.pushHudState();
+    if (recordPattern) {
+      this.recordSkillPatternStep({ skill: 'ivory_arrow', key: upgrade });
+      this.sound.unlock();
+      this.sound.playCollect(3);
+      this.pushHudState();
+    }
+    return true;
   }
 
-  public upgradeWoodenShuriken(upgrade: WoodenShurikenUpgradeKey): void {
-    if (!this.unlockedSkills.wooden_shuriken || this.skillPoints <= 0) return;
+  public upgradeWoodenShuriken(
+    upgrade: WoodenShurikenUpgradeKey,
+    recordPattern = true,
+  ): boolean {
+    if (!this.unlockedSkills.wooden_shuriken || this.skillPoints <= 0) return false;
     if (
       upgrade === 'quantity' &&
       this.woodenShurikenUpgrades.quantity >= MAX_SKILL_QUANTITY_LEVEL
     ) {
-      return;
+      return false;
     }
     this.skillPoints -= 1;
     this.woodenShurikenUpgrades[upgrade] += 1;
     this.allocationHistory.push({ kind: 'wooden_shuriken', key: upgrade });
-
-    this.sound.unlock();
-    this.sound.playCollect(3);
-    this.pushHudState();
+    if (recordPattern) {
+      this.recordSkillPatternStep({ skill: 'wooden_shuriken', key: upgrade });
+      this.sound.unlock();
+      this.sound.playCollect(3);
+      this.pushHudState();
+    }
+    return true;
   }
 
-  public upgradeMeteor(upgrade: MeteorUpgradeKey): void {
-    if (!this.unlockedSkills.meteor || this.skillPoints <= 0) return;
+  public upgradeMeteor(upgrade: MeteorUpgradeKey, recordPattern = true): boolean {
+    if (!this.unlockedSkills.meteor || this.skillPoints <= 0) return false;
     if (
       upgrade === 'quantity' &&
       this.meteorUpgrades.quantity >= MAX_SKILL_QUANTITY_LEVEL
     ) {
-      return;
+      return false;
     }
     this.skillPoints -= 1;
     this.meteorUpgrades[upgrade] += 1;
     this.allocationHistory.push({ kind: 'meteor', key: upgrade });
-
-    this.sound.unlock();
-    this.sound.playCollect(3);
-    this.pushHudState();
+    if (recordPattern) {
+      this.recordSkillPatternStep({ skill: 'meteor', key: upgrade });
+      this.sound.unlock();
+      this.sound.playCollect(3);
+      this.pushHudState();
+    }
+    return true;
   }
 
   public getAttackDamage(): number {
@@ -2993,7 +3372,12 @@ export class GameEngine {
   private applyLifesteal(damageDealt: number): void {
     const tomes = computeTomeBonuses(this.tomeLevels);
     if (tomes.lifestealPct <= 0 || this.hp <= 0 || this.hp >= this.maxHp) return;
-    this.hp = Math.min(this.maxHp, this.hp + damageDealt * tomes.lifestealPct);
+    if (this.lifestealHealPool <= 0) return;
+    const rawHeal = damageDealt * tomes.lifestealPct;
+    const clampedHeal = Math.min(rawHeal, this.lifestealHealPool);
+    if (clampedHeal <= 0) return;
+    this.lifestealHealPool -= clampedHeal;
+    this.hp = Math.min(this.maxHp, this.hp + clampedHeal);
   }
 
   private grantExp(baseAmount: number): void {
@@ -3014,6 +3398,7 @@ export class GameEngine {
     if (leveledUp) {
       this.sound.playLevelUp();
       this.spawnDustBurst(this.playerPos, 10);
+      this.runAutoLearnPass(false);
     }
   }
 
@@ -3114,6 +3499,9 @@ export class GameEngine {
     if (altar) {
       return this.summonNearbyBoss();
     }
+    if (this.getNearbyWindLift()) {
+      return this.useNearbyWindLift();
+    }
     if (this.buildingManager.getNearbyTotem(this.playerPos)) {
       return this.upgradeNearbyTotem();
     }
@@ -3157,6 +3545,18 @@ export class GameEngine {
         kind: 'altar',
         label: `[${key}] Summon ${altar.bossName}`,
         sublabel: altar.altarName,
+      };
+    }
+    const windLift = this.getNearbyWindLift();
+    if (windLift) {
+      return {
+        kind: 'wind_lift',
+        label: windLift.unlocked
+          ? `[${key}] Ascend Wind-Lift to Floor ${windLift.spot.targetFloor}`
+          : `[Locked] Wind-Lift · Floor ${windLift.spot.targetFloor}`,
+        sublabel: windLift.unlocked
+          ? `${windLift.spot.towerName} · Instant Rest Landing Shortcut`
+          : `Climb to Floor ${windLift.spot.targetFloor} once to awaken`,
       };
     }
     const totem = this.buildingManager.getNearbyTotem(this.playerPos);
@@ -4140,10 +4540,13 @@ export class GameEngine {
       }
     }
 
-    // Gentle passive health recovery when out of combat for 6s
+    // Gentle passive health recovery + accelerated Sanctuary Rest Landing recovery
+    const activeTowerSnapshot = this.getActiveTowerHud();
     if (!isDead && this.hp < this.maxHp) {
       this.outOfCombatTimer += dt;
-      if (this.outOfCombatTimer > 6.0) {
+      if (activeTowerSnapshot?.isInRestLanding && !this.bossManager.getActiveBossHud()) {
+        this.hp = Math.min(this.maxHp, this.hp + 4.0 * dt);
+      } else if (this.outOfCombatTimer > 6.0) {
         this.hp = Math.min(this.maxHp, this.hp + (1.2 + this.stats.vitality * 0.4) * dt);
       }
     }
@@ -4156,7 +4559,11 @@ export class GameEngine {
       this.isGrounded,
       isDead,
     );
+    let trapSlowFactor = 1;
     if (!isDead) {
+      if (towerTrapRes.slowFactor < 1) {
+        trapSlowFactor = towerTrapRes.slowFactor;
+      }
       if (this.isGrounded) {
         const carry = this.world.getMovingPlatformDeltaAt(
           this.playerPos.x,
@@ -4193,7 +4600,8 @@ export class GameEngine {
       }
 
       if (towerTrapRes.hitDamage > 0 && this.invulnTimer <= 0 && this.hp > 0) {
-        const trapDamage = Math.max(1, Math.round(this.maxHp * 0.25));
+        const dmgRatio = Math.max(0.05, Math.min(0.85, towerTrapRes.hitDamage / 100));
+        const trapDamage = Math.max(1, Math.round(this.maxHp * dmgRatio));
         this.hp = Math.max(0, this.hp - trapDamage);
         this.invulnTimer = 0.75;
         this.damageFlash = 1.0;
@@ -4261,7 +4669,7 @@ export class GameEngine {
     const accelRamp = Math.min(1, this.walkAccelTimer / 3.0);
     this.currentWalkSpeedMult = 1 + (topSpeedMult - 1) * accelRamp;
     const baseWalkSpeed = isSprinting ? 7.8 : 5.8;
-    const maxSpeed = baseWalkSpeed * this.currentWalkSpeedMult;
+    const maxSpeed = baseWalkSpeed * this.currentWalkSpeedMult * trapSlowFactor;
     const accel = this.isGrounded ? 42 : 18;
     const decel = this.isGrounded ? 34 : 5;
 
@@ -4568,16 +4976,10 @@ export class GameEngine {
         }
       }
 
-      // Tower Floor Entry: Randomize Floor Traps & Branching Paths (Floors 1-6) & Save Floor Checkpoints (Floors 1-7)
+      // Tower Floor Entry: Save Floor Checkpoints (Floors 1-7) & Awaken Wind-Lift Shortcuts (3 / 5 / 7)
       const towerHud = this.getActiveTowerHud();
       if (towerHud) {
         const floorKey = `${towerHud.bossType}:${towerHud.floor}`;
-        if (this.activeTowerFloorKey !== floorKey) {
-          this.activeTowerFloorKey = floorKey;
-          if (towerHud.floor >= 1 && towerHud.floor <= 6) {
-            this.world.randomizeTowerFloorTraps(towerHud.bossType, towerHud.floor);
-          }
-        }
         if (this.lastCheckpointFloorKey !== floorKey && this.isGrounded) {
           this.lastCheckpointFloorKey = floorKey;
           this.bossFloorCheckpoint = {
@@ -4588,22 +4990,43 @@ export class GameEngine {
             y: this.playerPos.y,
             z: this.playerPos.z,
           };
+          const milestone =
+            towerHud.floor >= 7
+              ? 7
+              : towerHud.floor >= 5
+                ? 5
+                : towerHud.floor >= 3
+                  ? 3
+                  : 0;
+          let awakenedMilestone = 0;
+          if (milestone > (this.towerShortcuts[towerHud.bossType] ?? 0)) {
+            this.towerShortcuts[towerHud.bossType] = milestone;
+            this.world.syncTowerShortcuts(this.towerShortcuts);
+            awakenedMilestone = milestone;
+          }
           this.saveGameToStorage();
-          this.sound.playCollect(2);
-          this.spawnDustBurst(this.playerPos, 10);
+          if (awakenedMilestone > 0) {
+            this.sound.playLevelUp();
+          } else {
+            this.sound.playCollect(2);
+          }
+          this.spawnDustBurst(this.playerPos, awakenedMilestone > 0 ? 18 : 10);
           this.triggerWorldBanner(
-            towerHud.floor === TOWER_FLOORS
-              ? 'Boss Floor Checkpoint Saved'
-              : `Floor ${towerHud.floor} Checkpoint Saved`,
-            towerHud.floor === TOWER_FLOORS
-              ? `${towerHud.towerName} · Floor ${TOWER_FLOORS} progress saved!`
-              : `${towerHud.towerName} · Floor ${towerHud.floor} saved!`,
-            'save',
+            awakenedMilestone > 0
+              ? `Wind-Lift Shortcut Awakened (Floor ${awakenedMilestone})`
+              : towerHud.floor === TOWER_FLOORS
+                ? 'Boss Floor Checkpoint Saved'
+                : `Floor ${towerHud.floor} Checkpoint Saved`,
+            awakenedMilestone > 0
+              ? `${towerHud.towerName} · Floor ${awakenedMilestone} Wind-Lift is now active at lower landings!`
+              : towerHud.floor === TOWER_FLOORS
+                ? `${towerHud.towerName} · Floor ${TOWER_FLOORS} progress saved!`
+                : `${towerHud.towerName} · Floor ${towerHud.floor} saved!`,
+            awakenedMilestone > 0 ? 'checkpoint' : 'save',
           );
           this.pushHudState();
         }
       } else {
-        this.activeTowerFloorKey = null;
         this.lastCheckpointFloorKey = null;
       }
 
@@ -4674,8 +5097,13 @@ export class GameEngine {
       }
     }
 
-    // Power-up countdowns
+    // Power-up countdowns & lifesteal per-second sustain budget (max 2.5% maxHp/s)
     this.magnetTimer = Math.max(0, this.magnetTimer - dt);
+    const maxLifestealPerSec = Math.max(2, this.maxHp * 0.025);
+    this.lifestealHealPool = Math.min(
+      maxLifestealPerSec,
+      this.lifestealHealPool + maxLifestealPerSec * dt,
+    );
 
     // Update Auto-Cast Skills (Fireball + Boss-dropped Ivory Arrow, Wooden Shuriken, Meteor)
     const tomeBonuses = computeTomeBonuses(this.tomeLevels);
@@ -4789,7 +5217,7 @@ export class GameEngine {
       this.world.colliderHash,
     );
 
-    // Update Active Biome Boss (5 attack skills & hazards, capped so boss cannot 1-shot the player)
+    // Update Active Biome Boss (percentage damage by difficulty + attack-pattern bonus)
     this.bossManager.update(
       dt,
       this.elapsed,
@@ -4797,10 +5225,11 @@ export class GameEngine {
       this.isGrounded,
       isDead,
       (dmg, hitDir) => {
-        const safeDmg = Math.min(dmg, Math.max(1, Math.floor(this.maxHp * 0.36)));
-        applyPlayerHit(safeDmg, hitDir);
+        applyPlayerHit(dmg, hitDir);
       },
       this.buildingManager,
+      this.difficulty,
+      this.maxHp,
     );
 
     // Update Placed Structures (doors, Defense Totems auto-firing, destroyed chest drops) & Build Ghost Preview
@@ -5316,6 +5745,7 @@ export class GameEngine {
       bossFloorCheckpoint: this.bossFloorCheckpoint
         ? { ...this.bossFloorCheckpoint }
         : null,
+      towerShortcuts: { ...this.towerShortcuts },
       coins: this.coins,
       magnetTimer: this.magnetTimer,
       airJumpsRemaining: this.airJumpsRemaining,
@@ -5359,6 +5789,8 @@ export class GameEngine {
       ),
       meteorUpgrades: { ...this.meteorUpgrades },
       meteorStats: computeMeteorStats(this.meteorUpgrades, tomeBonuses),
+      autoLearnSkills: this.autoLearnSkills,
+      skillPatternLabels: this.formatSkillPatternLabels(),
     });
   }
 
@@ -5391,6 +5823,15 @@ export class GameEngine {
       if (!this.isPaused && !this.unlockCelebration) {
         this.stepSimulation(dt);
       }
+      const dayInfo = this.getDayTimeInfo();
+      this.music.update({
+        biome: biomeAt(this.playerPos.x, this.playerPos.z),
+        isNight: dayInfo.isNight,
+        hasActiveBoss: this.bossManager.getActiveBossHud() !== null,
+        isOnBossFloor: this.getActiveTowerHud()?.floor === TOWER_FLOORS,
+        isPaused: this.isPaused || this.hasOpenModal || this.unlockCelebration !== null,
+        isDead: this.hp <= 0,
+      });
       this.renderer.render(this.scene, this.camera);
 
       if (this.isSoftwareGl) {
@@ -5435,6 +5876,7 @@ export class GameEngine {
     });
     this.occludedMatMap.clear();
     this.sound.dispose();
+    this.music.dispose();
     this.dustGeo.dispose();
     this.harvestChipGeo.dispose();
     this.harvestChipPool.forEach((p) => {

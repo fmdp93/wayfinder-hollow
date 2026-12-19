@@ -194,9 +194,9 @@ interface TowerTrapPlatform {
   trimMesh: THREE.Mesh;
   collider: RotatedBoxCollider;
 
-  // Bouncing
-  bounceGroup: THREE.Group;
-  bounceCap: THREE.Mesh;
+  // Bouncing (optional: only instantiated on towers using this trap)
+  bounceGroup?: THREE.Group;
+  bounceCap?: THREE.Mesh;
   bounceCooldown: number;
   bounceRecoil: number;
 
@@ -218,40 +218,40 @@ interface TowerTrapPlatform {
   deltaRotY: number;
 
   // Spikes
-  spikeGroup: THREE.Group;
-  spikeMeshes: THREE.Mesh[];
-  spikeRing: THREE.Mesh;
+  spikeGroup?: THREE.Group;
+  spikeMeshes?: THREE.Mesh[];
+  spikeRing?: THREE.Mesh;
   spikeCycle: number;
   spikeHitCooldown: number;
 
   // Bomb
-  bombGroup: THREE.Group;
-  bombBody: THREE.Mesh;
-  bombFuse: THREE.Mesh;
-  bombBlast: THREE.Mesh;
-  bombRing: THREE.Mesh;
+  bombGroup?: THREE.Group;
+  bombBody?: THREE.Mesh;
+  bombFuse?: THREE.Mesh;
+  bombBlast?: THREE.Mesh;
+  bombRing?: THREE.Mesh;
   bombState: 'ready' | 'armed' | 'exploding' | 'cooldown';
   bombTimer: number;
 
   // Pusher
-  pusherGroup: THREE.Group;
-  pusherMesh: THREE.Mesh;
-  pusherCollider: RotatedBoxCollider;
+  pusherGroup?: THREE.Group;
+  pusherMesh?: THREE.Mesh;
+  pusherCollider?: RotatedBoxCollider;
   pusherPhase: number;
   pusherPrevOffset: number;
   pusherHitCooldown: number;
 
   // Falling object
-  fallingObjGroup: THREE.Group;
-  fallingBoulder: THREE.Mesh;
-  fallingTargetRing: THREE.Mesh;
+  fallingObjGroup?: THREE.Group;
+  fallingBoulder?: THREE.Mesh;
+  fallingTargetRing?: THREE.Mesh;
   fallingObjCycle: number;
   fallingObjImpacted: boolean;
 
   // Gullets
-  gulletGroup: THREE.Group;
-  gulletNozzle: THREE.Mesh;
-  gulletBolt: THREE.Mesh;
+  gulletGroup?: THREE.Group;
+  gulletNozzle?: THREE.Mesh;
+  gulletBolt?: THREE.Mesh;
   gulletCycle: number;
   gulletBoltActive: boolean;
   gulletDirX: number;
@@ -261,44 +261,44 @@ interface TowerTrapPlatform {
   gulletBoltDist: number;
 
   // 7. Pendulum Blade (Deer Tower)
-  pendulumGroup: THREE.Group;
-  pendulumArm: THREE.Group;
+  pendulumGroup?: THREE.Group;
+  pendulumArm?: THREE.Group;
   pendulumPhase: number;
   pendulumHitCooldown: number;
 
   // 8. Frost Vent (Deer Tower)
-  frostVentGroup: THREE.Group;
-  frostCore: THREE.Mesh;
-  frostPlume: THREE.Mesh;
-  frostRing: THREE.Mesh;
+  frostVentGroup?: THREE.Group;
+  frostCore?: THREE.Mesh;
+  frostPlume?: THREE.Mesh;
+  frostRing?: THREE.Mesh;
   frostCycle: number;
   frostHitCooldown: number;
 
   // 9. Poison Spore Pod (Tree Tower)
-  sporeGroup: THREE.Group;
-  sporePod: THREE.Mesh;
-  sporeCloud: THREE.Mesh;
-  sporeRing: THREE.Mesh;
+  sporeGroup?: THREE.Group;
+  sporePod?: THREE.Mesh;
+  sporeCloud?: THREE.Mesh;
+  sporeRing?: THREE.Mesh;
   sporeState: 'idle' | 'swelling' | 'cloud' | 'cooldown';
   sporeTimer: number;
   sporeHitCooldown: number;
 
   // 10. Thorny Snare (Tree Tower)
-  snareGroup: THREE.Group;
-  snareClaws: THREE.Mesh[];
-  snareRing: THREE.Mesh;
+  snareGroup?: THREE.Group;
+  snareClaws?: THREE.Mesh[];
+  snareRing?: THREE.Mesh;
   snareCycle: number;
   snareHitCooldown: number;
 
   // 11. Saw Blade Track (Golem Tower)
-  sawGroup: THREE.Group;
-  sawDisc: THREE.Mesh;
+  sawGroup?: THREE.Group;
+  sawDisc?: THREE.Mesh;
   sawPhase: number;
   sawHitCooldown: number;
 
   // 12. Laser Sweeper Prism (Golem Tower)
-  laserGroup: THREE.Group;
-  laserBeam: THREE.Mesh;
+  laserGroup?: THREE.Group;
+  laserBeam?: THREE.Mesh;
   laserAngle: number;
   laserHitCooldown: number;
 }
@@ -407,29 +407,100 @@ export function buildBossTowers(
   const altarSigils: THREE.Mesh[] = [];
   const windLiftRuntimes: WindLiftRuntime[] = [];
 
+  // Per-floor culling & O(active floor) trap iteration indexes
+  const floorInteriorGroups = new Map<string, THREE.Group>();
+  const slotsByFloor = new Map<string, TowerTrapPlatform[]>();
+  const floorKey = (bossType: BossType, floor: number) => `${bossType}:${floor}`;
+  let lastActiveTrapKey = '';
+
+  // Precompute which trap kinds each boss tower actually spawns so we never build unused sub-rigs
+  const towerAllowedTraps: Record<BossType, Set<TowerTrapKind>> = {
+    deer: new Set([...TOWER_DIFFICULTY_PROFILES.deer.climbPool, ...TOWER_DIFFICULTY_PROFILES.deer.arenaPool]),
+    tree: new Set([...TOWER_DIFFICULTY_PROFILES.tree.climbPool, ...TOWER_DIFFICULTY_PROFILES.tree.arenaPool]),
+    golem: new Set([...TOWER_DIFFICULTY_PROFILES.golem.climbPool, ...TOWER_DIFFICULTY_PROFILES.golem.arenaPool]),
+  };
+
+  // Lightweight static mesh batcher -> collapses repeated architectural trim into single InstancedMesh draw calls
+  class InstanceBatcher {
+    private batches = new Map<string, { geo: THREE.BufferGeometry; mat: THREE.Material; matrices: THREE.Matrix4[] }>();
+    private dummy = new THREE.Object3D();
+
+    addBox(
+      geo: THREE.BufferGeometry,
+      mat: THREE.Material,
+      w: number,
+      h: number,
+      d: number,
+      cx: number,
+      cy: number,
+      cz: number,
+      rotY = 0,
+      rotX = 0,
+      rotZ = 0,
+    ) {
+      this.dummy.position.set(cx, cy, cz);
+      this.dummy.rotation.order = 'YXZ';
+      this.dummy.rotation.set(rotX, rotY, rotZ);
+      this.dummy.scale.set(w, h, d);
+      this.dummy.updateMatrix();
+      this.addMatrix(geo, mat, this.dummy.matrix);
+    }
+
+    addMatrix(geo: THREE.BufferGeometry, mat: THREE.Material, matrix: THREE.Matrix4) {
+      const key = `${geo.uuid}|${mat.uuid}`;
+      let b = this.batches.get(key);
+      if (!b) {
+        b = { geo, mat, matrices: [] };
+        this.batches.set(key, b);
+      }
+      b.matrices.push(matrix.clone());
+    }
+
+    flush(parent: THREE.Object3D) {
+      for (const b of this.batches.values()) {
+        if (b.matrices.length === 0) continue;
+        const inst = new THREE.InstancedMesh(b.geo, b.mat, b.matrices.length);
+        for (let i = 0; i < b.matrices.length; i++) {
+          inst.setMatrixAt(i, b.matrices[i]);
+        }
+        inst.instanceMatrix.needsUpdate = true;
+        inst.castShadow = false;
+        inst.receiveShadow = true;
+        inst.computeBoundingSphere();
+        parent.add(inst);
+      }
+      this.batches.clear();
+    }
+  }
+
   const sigilGeo = track(new THREE.OctahedronGeometry(0.95, 0));
-  const runeRingGeo = track(new THREE.TorusGeometry(4.1, 0.12, 8, 36));
+  const runeRingGeo = track(new THREE.TorusGeometry(4.1, 0.12, 8, 28));
   runeRingGeo.rotateX(Math.PI / 2);
 
   // Rest Landing & Wind-Lift Shortcut Shared Geometries
   const restDaisGeo = track(new THREE.CylinderGeometry(5.1, 5.5, 0.14, 16));
-  const restTrimRingGeo = track(new THREE.TorusGeometry(5.25, 0.09, 6, 32));
+  const restTrimRingGeo = track(new THREE.TorusGeometry(5.25, 0.09, 6, 24));
   restTrimRingGeo.rotateX(Math.PI / 2);
-  const restPostGeo = track(new THREE.CylinderGeometry(0.2, 0.28, 1.5, 8));
+  const restPostGeo = track(new THREE.CylinderGeometry(0.2, 0.28, 1.5, 6));
   const restLanternGeo = track(new THREE.OctahedronGeometry(0.32, 0));
-  const windLiftBaseGeo = track(new THREE.CylinderGeometry(1.42, 1.65, 0.22, 14));
-  const windLiftRimGeo = track(new THREE.TorusGeometry(1.3, 0.08, 8, 22));
+  const windLiftBaseGeo = track(new THREE.CylinderGeometry(1.42, 1.65, 0.22, 12));
+  const windLiftRimGeo = track(new THREE.TorusGeometry(1.3, 0.08, 6, 18));
   windLiftRimGeo.rotateX(Math.PI / 2);
-  const windLiftInnerRingGeo = track(new THREE.TorusGeometry(0.84, 0.055, 6, 18));
+  const windLiftInnerRingGeo = track(new THREE.TorusGeometry(0.84, 0.055, 6, 16));
   windLiftInnerRingGeo.rotateX(Math.PI / 2);
   const windLiftCrystalGeo = track(new THREE.OctahedronGeometry(0.3, 0));
-  const windLiftBeamGeo = track(new THREE.CylinderGeometry(0.72, 1.12, 4.8, 16, 1, true));
+  const windLiftBeamGeo = track(new THREE.CylinderGeometry(0.72, 1.12, 4.8, 12, 1, true));
   const treeCanopyClusterGeo = track(new THREE.IcosahedronGeometry(3.2, 0));
 
-  // Shared Trap Geometries & Materials (zero GC & shared GPU buffers)
+  // Shared Unit Architectural Geometries for InstancedMesh Batching & Glass Panes
   const unitSlabGeo = track(new THREE.BoxGeometry(1, 1, 1));
+  const unitPlaneGeo = track(new THREE.PlaneGeometry(1, 1));
+  const unitConeGeo = track(new THREE.ConeGeometry(1, 1, 6));
+  const unitOctGeo = track(new THREE.OctahedronGeometry(1, 0));
+  const unitCyl4Geo = track(new THREE.CylinderGeometry(1, 1, 1, 4));
+  // Shared Trap Geometries & Materials (zero GC & shared GPU buffers)
   const spikeConeGeo = track(new THREE.ConeGeometry(0.14, 0.56, 6));
-  const trapRingGeo = track(new THREE.RingGeometry(0.95, 1.32, 20));
+  const trapRingGeo = track(new THREE.RingGeometry(0.95, 1.32, 16));
   trapRingGeo.rotateX(-Math.PI / 2);
   const bombBodyGeo = track(new THREE.SphereGeometry(0.36, 12, 10));
   const bombCollarGeo = track(new THREE.CylinderGeometry(0.15, 0.18, 0.14, 8));
@@ -731,6 +802,27 @@ export function buildBossTowers(
     return mesh;
   };
 
+  const pushRotatedBoxCollider = (
+    w: number,
+    h: number,
+    d: number,
+    cx: number,
+    bottomY: number,
+    cz: number,
+    rotY: number,
+  ) => {
+    colliders.push({
+      type: 'rotated_box',
+      cx,
+      cz,
+      halfW: w * 0.5,
+      halfD: d * 0.5,
+      rotY,
+      minY: bottomY,
+      maxY: bottomY + h,
+    });
+  };
+
   const addCylinder = (
     parent: THREE.Object3D,
     radiusTop: number,
@@ -779,7 +871,7 @@ export function buildBossTowers(
     bottomY: number,
     cz: number,
     mat: THREE.Material,
-    curveSegments = 32,
+    curveSegments = 20,
   ) => {
     const geo = new THREE.ExtrudeGeometry(shape, {
       depth: height,
@@ -789,7 +881,7 @@ export function buildBossTowers(
     geo.rotateX(-Math.PI / 2);
     const mesh = new THREE.Mesh(track(geo), mat);
     mesh.position.set(cx, bottomY, cz);
-    mesh.castShadow = true;
+    mesh.castShadow = false;
     mesh.receiveShadow = true;
     parent.add(mesh);
     cameraBlockers.push(mesh);
@@ -820,14 +912,14 @@ export function buildBossTowers(
       const jambGeo = track(new THREE.BoxGeometry(0.85, doorHeight + 0.65, 1.3));
       const leftJamb = new THREE.Mesh(jambGeo, materials.stoneTrim);
       leftJamb.position.set(-halfDoor - 0.42, (doorHeight + 0.65) * 0.5, 0);
-      leftJamb.castShadow = true;
+      leftJamb.castShadow = !isSoftwareGl;
       leftJamb.receiveShadow = true;
       frameGroup.add(leftJamb);
       cameraBlockers.push(leftJamb);
 
       const rightJamb = new THREE.Mesh(jambGeo, materials.stoneTrim);
       rightJamb.position.set(halfDoor + 0.42, (doorHeight + 0.65) * 0.5, 0);
-      rightJamb.castShadow = true;
+      rightJamb.castShadow = !isSoftwareGl;
       rightJamb.receiveShadow = true;
       frameGroup.add(rightJamb);
       cameraBlockers.push(rightJamb);
@@ -837,7 +929,7 @@ export function buildBossTowers(
         materials.stonePrimary,
       );
       lintel.position.set(0, doorHeight + 0.85, 0);
-      lintel.castShadow = true;
+      lintel.castShadow = !isSoftwareGl;
       lintel.receiveShadow = true;
       frameGroup.add(lintel);
       cameraBlockers.push(lintel);
@@ -865,7 +957,7 @@ export function buildBossTowers(
     const buildLeaf = (pivot: THREE.Group, dirSign: number) => {
       const leaf = new THREE.Mesh(leafGeo, materials.timber);
       leaf.position.set(dirSign * (leafW * 0.5), doorHeight * 0.5, 0);
-      leaf.castShadow = true;
+      leaf.castShadow = !isSoftwareGl;
       leaf.receiveShadow = true;
       pivot.add(leaf);
       cameraBlockers.push(leaf);
@@ -942,7 +1034,7 @@ export function buildBossTowers(
     const slabMesh = new THREE.Mesh(unitSlabGeo, baseMat);
     slabMesh.scale.set(w, slabH, d);
     slabMesh.position.set(0, -slabH * 0.5, 0);
-    slabMesh.castShadow = slotKind === 'climb';
+    slabMesh.castShadow = !isSoftwareGl && slotKind === 'climb';
     slabMesh.receiveShadow = true;
     platformGroup.add(slabMesh);
 
@@ -964,99 +1056,127 @@ export function buildBossTowers(
     colliders.push(collider);
     dynamicColliders.push(collider);
 
-    // 1. Bouncing spring sub-group
-    const bounceGroup = new THREE.Group();
-    bounceGroup.visible = false;
-    platformGroup.add(bounceGroup);
-    const coil = new THREE.Mesh(springCoilGeo, materials.brass);
-    coil.position.set(0, 0.08, 0);
-    bounceGroup.add(coil);
-    const bounceCap = new THREE.Mesh(springCapGeo, trapBounceMat);
-    bounceCap.position.set(0, 0.16, 0);
-    bounceGroup.add(bounceCap);
+    const allowed = towerAllowedTraps[bossType];
+
+    // 1. Bouncing spring sub-group (only if biome uses bouncing)
+    let bounceGroup: THREE.Group | undefined;
+    let bounceCap: THREE.Mesh | undefined;
+    if (allowed.has('bouncing')) {
+      bounceGroup = new THREE.Group();
+      bounceGroup.visible = false;
+      platformGroup.add(bounceGroup);
+      const coil = new THREE.Mesh(springCoilGeo, materials.brass);
+      coil.position.set(0, 0.08, 0);
+      bounceGroup.add(coil);
+      bounceCap = new THREE.Mesh(springCapGeo, trapBounceMat);
+      bounceCap.position.set(0, 0.16, 0);
+      bounceGroup.add(bounceCap);
+    }
 
     // 2. Spikes sub-group
-    const spikeGroup = new THREE.Group();
-    spikeGroup.visible = false;
-    platformGroup.add(spikeGroup);
-    const spikeRing = new THREE.Mesh(trapRingGeo, trapWarnMat);
-    spikeRing.position.set(0, 0.055, 0);
-    spikeGroup.add(spikeRing);
-    const spikeMeshes: THREE.Mesh[] = [];
-    const spikeOffsets: Array<[number, number]> = [
-      [0, 0],
-      [-0.65, -0.6],
-      [0.65, -0.6],
-      [-0.65, 0.6],
-      [0.65, 0.6],
-    ];
-    for (const [sx, sz] of spikeOffsets) {
-      const sMesh = new THREE.Mesh(spikeConeGeo, trapSpikeMat);
-      sMesh.position.set(sx, -0.32, sz);
-      spikeGroup.add(sMesh);
-      spikeMeshes.push(sMesh);
+    let spikeGroup: THREE.Group | undefined;
+    let spikeRing: THREE.Mesh | undefined;
+    let spikeMeshes: THREE.Mesh[] | undefined;
+    if (allowed.has('spikes')) {
+      spikeGroup = new THREE.Group();
+      spikeGroup.visible = false;
+      platformGroup.add(spikeGroup);
+      spikeRing = new THREE.Mesh(trapRingGeo, trapWarnMat);
+      spikeRing.position.set(0, 0.055, 0);
+      spikeGroup.add(spikeRing);
+      spikeMeshes = [];
+      const spikeOffsets: Array<[number, number]> = [
+        [0, 0],
+        [-0.65, -0.6],
+        [0.65, -0.6],
+        [-0.65, 0.6],
+        [0.65, 0.6],
+      ];
+      for (const [sx, sz] of spikeOffsets) {
+        const sMesh = new THREE.Mesh(spikeConeGeo, trapSpikeMat);
+        sMesh.position.set(sx, -0.32, sz);
+        spikeGroup.add(sMesh);
+        spikeMeshes.push(sMesh);
+      }
     }
 
     // 3. Bomb sub-group
-    const bombGroup = new THREE.Group();
-    bombGroup.visible = false;
-    platformGroup.add(bombGroup);
-    const bombRing = new THREE.Mesh(trapRingGeo, trapWarnMat);
-    bombRing.position.set(0, 0.055, 0);
-    bombGroup.add(bombRing);
-    const bombBody = new THREE.Mesh(bombBodyGeo, trapIronMat);
-    bombBody.position.set(0, 0.36, 0);
-    bombGroup.add(bombBody);
-    const collar = new THREE.Mesh(bombCollarGeo, materials.brass);
-    collar.position.set(0, 0.68, 0);
-    bombGroup.add(collar);
-    const bombFuse = new THREE.Mesh(bombFuseGeo, trapDangerMat);
-    bombFuse.position.set(0, 0.82, 0);
-    bombGroup.add(bombFuse);
-    const bombBlast = new THREE.Mesh(bombBlastGeo, trapBlastMat);
-    bombBlast.position.set(0, 0.55, 0);
-    bombBlast.visible = false;
-    bombGroup.add(bombBlast);
+    let bombGroup: THREE.Group | undefined;
+    let bombRing: THREE.Mesh | undefined;
+    let bombBody: THREE.Mesh | undefined;
+    let bombFuse: THREE.Mesh | undefined;
+    let bombBlast: THREE.Mesh | undefined;
+    if (allowed.has('bomb')) {
+      bombGroup = new THREE.Group();
+      bombGroup.visible = false;
+      platformGroup.add(bombGroup);
+      bombRing = new THREE.Mesh(trapRingGeo, trapWarnMat);
+      bombRing.position.set(0, 0.055, 0);
+      bombGroup.add(bombRing);
+      bombBody = new THREE.Mesh(bombBodyGeo, trapIronMat);
+      bombBody.position.set(0, 0.36, 0);
+      bombGroup.add(bombBody);
+      const collar = new THREE.Mesh(bombCollarGeo, materials.brass);
+      collar.position.set(0, 0.68, 0);
+      bombGroup.add(collar);
+      bombFuse = new THREE.Mesh(bombFuseGeo, trapDangerMat);
+      bombFuse.position.set(0, 0.82, 0);
+      bombGroup.add(bombFuse);
+      bombBlast = new THREE.Mesh(bombBlastGeo, trapBlastMat);
+      bombBlast.position.set(0, 0.55, 0);
+      bombBlast.visible = false;
+      bombGroup.add(bombBlast);
+    }
 
     // 4. Pusher sweeping obstacle sub-group
-    const pusherGroup = new THREE.Group();
-    pusherGroup.visible = false;
-    platformGroup.add(pusherGroup);
-    const pusherMesh = new THREE.Mesh(pusherBodyGeo, trapIronMat);
-    pusherMesh.position.set(0, 0.54, 0);
-    pusherMesh.castShadow = true;
-    const pStripe = new THREE.Mesh(pusherStripeGeo, trapWarnMat);
-    pusherMesh.add(pStripe);
-    pusherGroup.add(pusherMesh);
+    let pusherGroup: THREE.Group | undefined;
+    let pusherMesh: THREE.Mesh | undefined;
+    let pusherCollider: RotatedBoxCollider | undefined;
+    if (allowed.has('pusher')) {
+      pusherGroup = new THREE.Group();
+      pusherGroup.visible = false;
+      platformGroup.add(pusherGroup);
+      pusherMesh = new THREE.Mesh(pusherBodyGeo, trapIronMat);
+      pusherMesh.position.set(0, 0.54, 0);
+      pusherMesh.castShadow = !isSoftwareGl;
+      const pStripe = new THREE.Mesh(pusherStripeGeo, trapWarnMat);
+      pusherMesh.add(pStripe);
+      pusherGroup.add(pusherMesh);
 
-    const pusherCollider: RotatedBoxCollider = {
-      type: 'rotated_box',
-      cx: px,
-      cz: pz,
-      halfW: 0.55,
-      halfD: 0.46,
-      rotY,
-      minY: -9999,
-      maxY: -9999,
-    };
-    colliders.push(pusherCollider);
-    dynamicColliders.push(pusherCollider);
+      pusherCollider = {
+        type: 'rotated_box',
+        cx: px,
+        cz: pz,
+        halfW: 0.55,
+        halfD: 0.46,
+        rotY,
+        minY: -9999,
+        maxY: -9999,
+      };
+      colliders.push(pusherCollider);
+      dynamicColliders.push(pusherCollider);
+    }
 
     // 5. Falling Object (world-anchored above platform)
-    const fallingObjGroup = new THREE.Group();
-    fallingObjGroup.position.set(px, topY, pz);
-    fallingObjGroup.visible = false;
-    parent.add(fallingObjGroup);
-    const fallingTargetRing = new THREE.Mesh(fallingTargetGeo, trapWarnMat);
-    fallingTargetRing.position.set(0, 0.055, 0);
-    fallingObjGroup.add(fallingTargetRing);
-    const fallingBoulder = new THREE.Mesh(fallingBoulderGeo, trapIronMat);
-    fallingBoulder.position.set(0, 6.2, 0);
-    fallingBoulder.castShadow = true;
-    const bCore = new THREE.Mesh(bombCollarGeo, trapDangerMat);
-    bCore.scale.set(2.4, 2.4, 2.4);
-    fallingBoulder.add(bCore);
-    fallingObjGroup.add(fallingBoulder);
+    let fallingObjGroup: THREE.Group | undefined;
+    let fallingTargetRing: THREE.Mesh | undefined;
+    let fallingBoulder: THREE.Mesh | undefined;
+    if (allowed.has('falling_object')) {
+      fallingObjGroup = new THREE.Group();
+      fallingObjGroup.position.set(px, topY, pz);
+      fallingObjGroup.visible = false;
+      parent.add(fallingObjGroup);
+      fallingTargetRing = new THREE.Mesh(fallingTargetGeo, trapWarnMat);
+      fallingTargetRing.position.set(0, 0.055, 0);
+      fallingObjGroup.add(fallingTargetRing);
+      fallingBoulder = new THREE.Mesh(fallingBoulderGeo, trapIronMat);
+      fallingBoulder.position.set(0, 6.2, 0);
+      fallingBoulder.castShadow = !isSoftwareGl;
+      const bCore = new THREE.Mesh(bombCollarGeo, trapDangerMat);
+      bCore.scale.set(2.4, 2.4, 2.4);
+      fallingBoulder.add(bCore);
+      fallingObjGroup.add(fallingBoulder);
+    }
 
     // 6. Gullet Turret (world-anchored 4.1m beside platform perpendicular to rotY)
     const perpX = Math.cos(rotY);
@@ -1066,132 +1186,166 @@ export function buildBossTowers(
     const gulletDirX = -perpX;
     const gulletDirZ = -perpZ;
 
-    const gulletGroup = new THREE.Group();
-    gulletGroup.position.set(gulletStartX, topY, gulletStartZ);
-    gulletGroup.visible = false;
-    parent.add(gulletGroup);
+    let gulletGroup: THREE.Group | undefined;
+    let gulletNozzle: THREE.Mesh | undefined;
+    let gulletBolt: THREE.Mesh | undefined;
+    if (allowed.has('gullets')) {
+      gulletGroup = new THREE.Group();
+      gulletGroup.position.set(gulletStartX, topY, gulletStartZ);
+      gulletGroup.visible = false;
+      parent.add(gulletGroup);
 
-    const gBase = new THREE.Mesh(gulletBaseGeo, materials.stoneTrim);
-    gBase.position.set(0, 0.52, 0);
-    gBase.rotation.y = rotY;
-    gulletGroup.add(gBase);
+      const gBase = new THREE.Mesh(gulletBaseGeo, materials.stoneTrim);
+      gBase.position.set(0, 0.52, 0);
+      gBase.rotation.y = rotY;
+      gulletGroup.add(gBase);
 
-    const gulletNozzle = new THREE.Mesh(gulletNozzleGeo, trapWarnMat);
-    gulletNozzle.position.set(0, 0.96, 0);
-    gulletNozzle.rotation.y = Math.atan2(gulletDirX, gulletDirZ);
-    gulletGroup.add(gulletNozzle);
+      gulletNozzle = new THREE.Mesh(gulletNozzleGeo, trapWarnMat);
+      gulletNozzle.position.set(0, 0.96, 0);
+      gulletNozzle.rotation.y = Math.atan2(gulletDirX, gulletDirZ);
+      gulletGroup.add(gulletNozzle);
 
-    const gulletBolt = new THREE.Mesh(gulletBoltGeo, trapDangerMat);
-    gulletBolt.position.set(0, 0.96, 0);
-    gulletBolt.visible = false;
-    gulletGroup.add(gulletBolt);
+      gulletBolt = new THREE.Mesh(gulletBoltGeo, trapDangerMat);
+      gulletBolt.position.set(0, 0.96, 0);
+      gulletBolt.visible = false;
+      gulletGroup.add(gulletBolt);
+    }
 
     // 7. Pendulum Blade (Deer Tower)
-    const pendulumGroup = new THREE.Group();
-    pendulumGroup.visible = false;
-    platformGroup.add(pendulumGroup);
-    const pLeft = new THREE.Mesh(pendPostGeo, trapIronMat);
-    pLeft.position.set(-1.3, 1.65, 0);
-    pendulumGroup.add(pLeft);
-    const pRight = new THREE.Mesh(pendPostGeo, trapIronMat);
-    pRight.position.set(1.3, 1.65, 0);
-    pendulumGroup.add(pRight);
-    const pCross = new THREE.Mesh(pendCrossGeo, trapIronMat);
-    pCross.position.set(0, 3.2, 0);
-    pendulumGroup.add(pCross);
-    const pendulumArm = new THREE.Group();
-    pendulumArm.position.set(0, 3.15, 0);
-    pendulumGroup.add(pendulumArm);
-    const pRod = new THREE.Mesh(pendRodGeo, trapIronMat);
-    pRod.position.set(0, -1.18, 0);
-    pendulumArm.add(pRod);
-    const pBlade = new THREE.Mesh(pendBladeGeo, trapSpikeMat);
-    pBlade.position.set(0, -2.35, 0);
-    pendulumArm.add(pBlade);
-    const pEdge = new THREE.Mesh(pendBladeGeo, trapWarnMat);
-    pEdge.scale.set(1.06, 0.22, 1.2);
-    pEdge.position.set(0, -2.52, 0);
-    pendulumArm.add(pEdge);
+    let pendulumGroup: THREE.Group | undefined;
+    let pendulumArm: THREE.Group | undefined;
+    if (allowed.has('pendulum_blade')) {
+      pendulumGroup = new THREE.Group();
+      pendulumGroup.visible = false;
+      platformGroup.add(pendulumGroup);
+      const pLeft = new THREE.Mesh(pendPostGeo, trapIronMat);
+      pLeft.position.set(-1.3, 1.65, 0);
+      pendulumGroup.add(pLeft);
+      const pRight = new THREE.Mesh(pendPostGeo, trapIronMat);
+      pRight.position.set(1.3, 1.65, 0);
+      pendulumGroup.add(pRight);
+      const pCross = new THREE.Mesh(pendCrossGeo, trapIronMat);
+      pCross.position.set(0, 3.2, 0);
+      pendulumGroup.add(pCross);
+      pendulumArm = new THREE.Group();
+      pendulumArm.position.set(0, 3.15, 0);
+      pendulumGroup.add(pendulumArm);
+      const pRod = new THREE.Mesh(pendRodGeo, trapIronMat);
+      pRod.position.set(0, -1.18, 0);
+      pendulumArm.add(pRod);
+      const pBlade = new THREE.Mesh(pendBladeGeo, trapSpikeMat);
+      pBlade.position.set(0, -2.35, 0);
+      pendulumArm.add(pBlade);
+      const pEdge = new THREE.Mesh(pendBladeGeo, trapWarnMat);
+      pEdge.scale.set(1.06, 0.22, 1.2);
+      pEdge.position.set(0, -2.52, 0);
+      pendulumArm.add(pEdge);
+    }
 
     // 8. Frost Vent (Deer Tower)
-    const frostVentGroup = new THREE.Group();
-    frostVentGroup.visible = false;
-    platformGroup.add(frostVentGroup);
-    const frostRing = new THREE.Mesh(trapRingGeo, trapShrinkMat);
-    frostRing.position.set(0, 0.055, 0);
-    frostVentGroup.add(frostRing);
-    const frostCore = new THREE.Mesh(frostCoreGeo, trapFrostMat);
-    frostCore.position.set(0, 0.28, 0);
-    frostVentGroup.add(frostCore);
-    const frostPlume = new THREE.Mesh(frostPlumeGeo, trapFrostMat);
-    frostPlume.position.set(0, 1.7, 0);
-    frostPlume.visible = false;
-    frostVentGroup.add(frostPlume);
+    let frostVentGroup: THREE.Group | undefined;
+    let frostRing: THREE.Mesh | undefined;
+    let frostCore: THREE.Mesh | undefined;
+    let frostPlume: THREE.Mesh | undefined;
+    if (allowed.has('frost_vent')) {
+      frostVentGroup = new THREE.Group();
+      frostVentGroup.visible = false;
+      platformGroup.add(frostVentGroup);
+      frostRing = new THREE.Mesh(trapRingGeo, trapShrinkMat);
+      frostRing.position.set(0, 0.055, 0);
+      frostVentGroup.add(frostRing);
+      frostCore = new THREE.Mesh(frostCoreGeo, trapFrostMat);
+      frostCore.position.set(0, 0.28, 0);
+      frostVentGroup.add(frostCore);
+      frostPlume = new THREE.Mesh(frostPlumeGeo, trapFrostMat);
+      frostPlume.position.set(0, 1.7, 0);
+      frostPlume.visible = false;
+      frostVentGroup.add(frostPlume);
+    }
 
     // 9. Poison Spore Pod (Tree Tower)
-    const sporeGroup = new THREE.Group();
-    sporeGroup.visible = false;
-    platformGroup.add(sporeGroup);
-    const sporeRing = new THREE.Mesh(trapRingGeo, trapBounceMat);
-    sporeRing.position.set(0, 0.055, 0);
-    sporeGroup.add(sporeRing);
-    const sStem = new THREE.Mesh(sporeStemGeo, trapBriarMat);
-    sStem.position.set(0, 0.26, 0);
-    sporeGroup.add(sStem);
-    const sporePod = new THREE.Mesh(sporeCapGeo, trapSporeMat);
-    sporePod.position.set(0, 0.48, 0);
-    sporeGroup.add(sporePod);
-    const sporeCloud = new THREE.Mesh(sporeCloudGeo, trapSporeCloudMat);
-    sporeCloud.position.set(0, 0.9, 0);
-    sporeCloud.visible = false;
-    sporeGroup.add(sporeCloud);
+    let sporeGroup: THREE.Group | undefined;
+    let sporeRing: THREE.Mesh | undefined;
+    let sporePod: THREE.Mesh | undefined;
+    let sporeCloud: THREE.Mesh | undefined;
+    if (allowed.has('poison_spore')) {
+      sporeGroup = new THREE.Group();
+      sporeGroup.visible = false;
+      platformGroup.add(sporeGroup);
+      sporeRing = new THREE.Mesh(trapRingGeo, trapBounceMat);
+      sporeRing.position.set(0, 0.055, 0);
+      sporeGroup.add(sporeRing);
+      const sStem = new THREE.Mesh(sporeStemGeo, trapBriarMat);
+      sStem.position.set(0, 0.26, 0);
+      sporeGroup.add(sStem);
+      sporePod = new THREE.Mesh(sporeCapGeo, trapSporeMat);
+      sporePod.position.set(0, 0.48, 0);
+      sporeGroup.add(sporePod);
+      sporeCloud = new THREE.Mesh(sporeCloudGeo, trapSporeCloudMat);
+      sporeCloud.position.set(0, 0.9, 0);
+      sporeCloud.visible = false;
+      sporeGroup.add(sporeCloud);
+    }
 
     // 10. Thorny Snare (Tree Tower)
-    const snareGroup = new THREE.Group();
-    snareGroup.visible = false;
-    platformGroup.add(snareGroup);
-    const snareRing = new THREE.Mesh(trapRingGeo, trapBriarMat);
-    snareRing.position.set(0, 0.055, 0);
-    snareGroup.add(snareRing);
-    const snareClaws: THREE.Mesh[] = [];
-    for (let c = 0; c < 6; c++) {
-      const a = (c / 6) * Math.PI * 2;
-      const claw = new THREE.Mesh(snareClawGeo, trapBriarMat);
-      claw.position.set(Math.cos(a) * 1.15, -0.3, Math.sin(a) * 1.15);
-      claw.rotation.z = Math.cos(a) * 0.42;
-      claw.rotation.x = -Math.sin(a) * 0.42;
-      snareGroup.add(claw);
-      snareClaws.push(claw);
+    let snareGroup: THREE.Group | undefined;
+    let snareRing: THREE.Mesh | undefined;
+    let snareClaws: THREE.Mesh[] | undefined;
+    if (allowed.has('thorny_snare')) {
+      snareGroup = new THREE.Group();
+      snareGroup.visible = false;
+      platformGroup.add(snareGroup);
+      snareRing = new THREE.Mesh(trapRingGeo, trapBriarMat);
+      snareRing.position.set(0, 0.055, 0);
+      snareGroup.add(snareRing);
+      snareClaws = [];
+      for (let c = 0; c < 6; c++) {
+        const a = (c / 6) * Math.PI * 2;
+        const claw = new THREE.Mesh(snareClawGeo, trapBriarMat);
+        claw.position.set(Math.cos(a) * 1.15, -0.3, Math.sin(a) * 1.15);
+        claw.rotation.z = Math.cos(a) * 0.42;
+        claw.rotation.x = -Math.sin(a) * 0.42;
+        snareGroup.add(claw);
+        snareClaws.push(claw);
+      }
     }
 
     // 11. Saw Blade Track (Golem Tower)
-    const sawGroup = new THREE.Group();
-    sawGroup.visible = false;
-    platformGroup.add(sawGroup);
-    const sRail = new THREE.Mesh(sawRailGeo, trapIronMat);
-    sRail.position.set(0, 0.06, 0);
-    sawGroup.add(sRail);
-    const sawDisc = new THREE.Mesh(sawDiscGeo, trapSpikeMat);
-    sawDisc.rotation.x = Math.PI / 2;
-    sawDisc.position.set(0, 0.72, 0);
-    const sawRim = new THREE.Mesh(sawDiscGeo, trapDangerMat);
-    sawRim.scale.set(1.06, 0.45, 1.06);
-    sawDisc.add(sawRim);
-    sawGroup.add(sawDisc);
+    let sawGroup: THREE.Group | undefined;
+    let sawDisc: THREE.Mesh | undefined;
+    if (allowed.has('saw_blade')) {
+      sawGroup = new THREE.Group();
+      sawGroup.visible = false;
+      platformGroup.add(sawGroup);
+      const sRail = new THREE.Mesh(sawRailGeo, trapIronMat);
+      sRail.position.set(0, 0.06, 0);
+      sawGroup.add(sRail);
+      sawDisc = new THREE.Mesh(sawDiscGeo, trapSpikeMat);
+      sawDisc.rotation.x = Math.PI / 2;
+      sawDisc.position.set(0, 0.72, 0);
+      const sawRim = new THREE.Mesh(sawDiscGeo, trapDangerMat);
+      sawRim.scale.set(1.06, 0.45, 1.06);
+      sawDisc.add(sawRim);
+      sawGroup.add(sawDisc);
+    }
 
     // 12. Laser Sweeper Prism (Golem Tower)
-    const laserGroup = new THREE.Group();
-    laserGroup.visible = false;
-    platformGroup.add(laserGroup);
-    const lPed = new THREE.Mesh(laserPedestalGeo, trapIronMat);
-    lPed.position.set(0, 0.42, 0);
-    laserGroup.add(lPed);
-    const lCry = new THREE.Mesh(laserCrystalGeo, trapDangerMat);
-    lCry.position.set(0, 1.0, 0);
-    laserGroup.add(lCry);
-    const laserBeam = new THREE.Mesh(laserBeamGeo, trapLaserMat);
-    laserBeam.position.set(0, 0.72, 0);
-    laserGroup.add(laserBeam);
+    let laserGroup: THREE.Group | undefined;
+    let laserBeam: THREE.Mesh | undefined;
+    if (allowed.has('laser_sweeper')) {
+      laserGroup = new THREE.Group();
+      laserGroup.visible = false;
+      platformGroup.add(laserGroup);
+      const lPed = new THREE.Mesh(laserPedestalGeo, trapIronMat);
+      lPed.position.set(0, 0.42, 0);
+      laserGroup.add(lPed);
+      const lCry = new THREE.Mesh(laserCrystalGeo, trapDangerMat);
+      lCry.position.set(0, 1.0, 0);
+      laserGroup.add(lCry);
+      laserBeam = new THREE.Mesh(laserBeamGeo, trapLaserMat);
+      laserBeam.position.set(0, 0.72, 0);
+      laserGroup.add(laserBeam);
+    }
 
     const slot: TowerTrapPlatform = {
       bossType,
@@ -1306,6 +1460,13 @@ export function buildBossTowers(
       laserHitCooldown: 0,
     };
     trapPlatforms.push(slot);
+    const fk = floorKey(bossType, floor);
+    let list = slotsByFloor.get(fk);
+    if (!list) {
+      list = [];
+      slotsByFloor.set(fk, list);
+    }
+    list.push(slot);
     return slot;
   };
 
@@ -1369,7 +1530,7 @@ export function buildBossTowers(
     }
   };
 
-  const MAX_CLIMB_SLOTS_PER_FLOOR = 60;
+  const MAX_CLIMB_SLOTS_PER_FLOOR = 42;
 
   const isInsideHoleRect = (
     lx: number,
@@ -1545,7 +1706,7 @@ export function buildBossTowers(
     }
   };
 
-  // Generates 3 to 5 distinct randomized platform branches per floor converging onto ascendHole (which can be anywhere on the floor)
+  // Generates 2 to 3 spacious, wide-separated platform routes per floor converging onto ascendHole
   const generateBranchClimbNodes = (
     desc: FloorClimbLayoutDescriptor,
     rng: () => number,
@@ -1566,15 +1727,15 @@ export function buildBossTowers(
       restLz,
     } = desc;
 
-    const branchCount = 3 + Math.floor(rng() * 3); // 3, 4, or 5 branches per floor
+    const branchCount = isSquare ? 2 : rng() < 0.55 ? 2 : 3;
     const tierExtent = getTowerTierWallExtent(bossType, floor - 1);
-    const radialPadLimit = tierExtent - 3.8;
+    const radialPadLimit = tierExtent - 4.4;
 
     const isPadPointClear = (lx: number, lz: number, allowInsideAscend: boolean): boolean => {
       if (isSquare) {
         if (Math.abs(lx) > radialPadLimit || Math.abs(lz) > radialPadLimit) return false;
         // Avoid 4 structural pillars at (±10.5, ±10.5)
-        if (Math.abs(Math.abs(lx) - 10.5) < 2.6 && Math.abs(Math.abs(lz) - 10.5) < 2.6) {
+        if (Math.abs(Math.abs(lx) - 10.5) < 2.9 && Math.abs(Math.abs(lz) - 10.5) < 2.9) {
           return false;
         }
       } else {
@@ -1582,20 +1743,21 @@ export function buildBossTowers(
         // Avoid 8 structural pillars at r = 21m
         for (let p = 0; p < 8; p++) {
           const pa = p * (Math.PI * 0.25) + 0.15;
-          if (Math.hypot(lx - Math.sin(pa) * 21.0, lz - Math.cos(pa) * 21.0) < 2.6) {
+          if (Math.hypot(lx - Math.sin(pa) * 21.0, lz - Math.cos(pa) * 21.0) < 2.9) {
             return false;
           }
         }
       }
-      if (Math.hypot(lx - restLx, lz - restLz) < TOWER_REST_LANDING_RADIUS + 1.2) {
+      if (Math.hypot(lx - restLx, lz - restLz) < TOWER_REST_LANDING_RADIUS + 2.0) {
         return false;
       }
-      if (!allowInsideAscend && isInsideHoleRect(lx, lz, ascendHole, 1.5)) return false;
-      if (isInsideHoleRect(lx, lz, dropHole, 2.2)) return false;
+      if (!allowInsideAscend && isInsideHoleRect(lx, lz, ascendHole, 1.8)) return false;
+      if (isInsideHoleRect(lx, lz, dropHole, 2.5)) return false;
       return true;
     };
 
-    // Measure unobstructed launch reach around ascendHole across 16 angles
+    // Measure unobstructed launch reach around ascendHole across the full floor radius
+    const maxSearchDist = isSquare ? Math.min(26.0, tierExtent - 4.0) : Math.min(38.0, tierExtent - 10.0);
     const candAngles: Array<{ ang: number; reach: number }> = [];
     const baseSpin = rng() * Math.PI * 2;
     for (let i = 0; i < 16; i++) {
@@ -1603,32 +1765,35 @@ export function buildBossTowers(
       const ux = Math.cos(ang);
       const uz = Math.sin(ang);
       let reach = 0;
-      for (let dist = 9.0; dist <= 24.0; dist += 1.5) {
+      for (let dist = 10.0; dist <= maxSearchDist; dist += 2.0) {
         const px = ascendHole.cx + ux * dist;
         const pz = ascendHole.cz + uz * dist;
         if (!isPadPointClear(px, pz, false)) break;
-        // On ground floor keep front entrance corridor open
-        if (floor === 1 && Math.hypot(px - gateDirX * 26, pz - gateDirZ * 26) < 7.0) {
+        if (floor === 1 && Math.hypot(px - gateDirX * (isSquare ? 24 : 46), pz - gateDirZ * (isSquare ? 24 : 46)) < 8.0) {
           break;
         }
         reach = dist;
       }
-      if (reach >= 11.0) {
+      if (reach >= 12.0) {
         candAngles.push({ ang, reach });
       }
     }
 
-    // Pick branchCount well-separated approach directions (even if shaft is near one side!)
+    // Greedy max-min angular separation so routes start on opposite/wide sectors of the arena
+    const minBranchSep = branchCount === 2 ? 1.8 : 1.35;
     const pickedDirs: Array<{ ang: number; reach: number }> = [];
     if (candAngles.length >= branchCount) {
-      // Greedy max-min angular separation starting from a random valid candidate
       const firstIdx = Math.floor(rng() * candAngles.length);
       pickedDirs.push(candAngles[firstIdx]);
       while (pickedDirs.length < branchCount) {
         let bestCand = candAngles[0];
         let bestScore = -1;
         for (const cand of candAngles) {
-          if (pickedDirs.some((p) => Math.abs(Math.atan2(Math.sin(cand.ang - p.ang), Math.cos(cand.ang - p.ang))) < 0.55)) {
+          if (
+            pickedDirs.some(
+              (p) => Math.abs(Math.atan2(Math.sin(cand.ang - p.ang), Math.cos(cand.ang - p.ang))) < minBranchSep,
+            )
+          ) {
             continue;
           }
           let minSep = Math.PI;
@@ -1636,7 +1801,7 @@ export function buildBossTowers(
             const sep = Math.abs(Math.atan2(Math.sin(cand.ang - p.ang), Math.cos(cand.ang - p.ang)));
             if (sep < minSep) minSep = sep;
           }
-          const score = minSep * 10 + cand.reach * 0.25;
+          const score = minSep * 12 + cand.reach * 0.3;
           if (score > bestScore) {
             bestScore = score;
             bestCand = cand;
@@ -1648,42 +1813,43 @@ export function buildBossTowers(
     }
     while (pickedDirs.length < branchCount) {
       const ang = baseSpin + (pickedDirs.length * Math.PI * 2) / branchCount;
-      pickedDirs.push({ ang, reach: 14.5 });
+      pickedDirs.push({ ang, reach: isSquare ? 18.0 : 28.0 });
     }
 
     const nodes: ClimbNodeDef[] = [];
+    const placedLocal: Array<{ x: number; z: number; y: number; branch: number }> = [];
     const branchMids: Array<{ x: number; z: number; lvl: number }> = [];
     const branchLasts: Array<{ x: number; z: number; lvl: number }> = [];
 
+    const stepsPerBranch = 11;
     for (let b = 0; b < pickedDirs.length; b++) {
       const dir = pickedDirs[b];
       const baseAng = dir.ang;
-      const rStart = Math.min(dir.reach - 1.2, 17.5 + rng() * 2.5);
-      const rEnd = Math.min(ascendHole.hw, ascendHole.hd) + 1.6;
+      const rStart = Math.min(dir.reach - 1.5, isSquare ? 21.5 : 33.0);
+      const rEnd = Math.min(ascendHole.hw, ascendHole.hd) + 2.4;
       const sweepDir = b % 2 === 0 ? 1 : -1;
-      const lateralWiggle = 2.0 + rng() * 1.4;
+      const spiralArc = isSquare ? 0.58 : 0.72;
+      const lateralWiggle = isSquare ? 1.8 : 2.8;
 
-      let prevX = ascendHole.cx + Math.cos(baseAng) * (rStart + 2.5);
-      let prevZ = ascendHole.cz + Math.sin(baseAng) * (rStart + 2.5);
+      let prevX = ascendHole.cx + Math.cos(baseAng) * (rStart + 4.5);
+      let prevZ = ascendHole.cz + Math.sin(baseAng) * (rStart + 4.5);
 
-      // 10 crisp jumpable steps per branch (deltaY = 1.62m per step, easily reachable!)
-      const stepsPerBranch = 10;
+      // 11 spacious jumpable steps per branch (deltaY = 1.485m vs 1.98m apex; 4.6-5.5m center stride = 1.4-2.3m clear edge gap)
       for (let s = 0; s < stepsPerBranch; s++) {
         const t = s / (stepsPerBranch - 1);
-        const lvl = 1.0 + s * 1.2; // 1.0 -> 11.8
+        const lvl = 1.0 + s * 1.1; // 1.0 -> 12.0
         const rad = THREE.MathUtils.lerp(rStart, rEnd, t);
-        // Smooth S-curve & gentle corkscrew so vertical pads never stack directly overhead
         const curveAng =
           baseAng +
-          sweepDir * (0.28 * Math.sin(t * Math.PI) + 0.14 * Math.sin(t * Math.PI * 2.2));
+          sweepDir * (spiralArc * Math.sin(t * Math.PI * 0.92) + 0.16 * Math.sin(t * Math.PI * 2.0));
         const ux = Math.cos(curveAng);
         const uz = Math.sin(curveAng);
         const perpX = -uz;
         const perpZ = ux;
-        const wiggle = Math.sin(t * Math.PI * 2.0 + b) * lateralWiggle * (1 - t * 0.45);
+        const wiggle = Math.sin(t * Math.PI * 1.75 + b) * lateralWiggle * (1 - t * 0.55);
 
-        let px = ascendHole.cx + ux * rad + perpX * wiggle + (rng() - 0.5) * 0.45;
-        let pz = ascendHole.cz + uz * rad + perpZ * wiggle + (rng() - 0.5) * 0.45;
+        let px = ascendHole.cx + ux * rad + perpX * wiggle + (rng() - 0.5) * 0.35;
+        let pz = ascendHole.cz + uz * rad + perpZ * wiggle + (rng() - 0.5) * 0.35;
 
         // Clamp cleanly inside tapered floor walls
         const padClamp = radialPadLimit - 0.4;
@@ -1703,11 +1869,11 @@ export function buildBossTowers(
           for (const sx of [-10.5, 10.5]) {
             for (const sz of [-10.5, 10.5]) {
               const d = Math.hypot(px - sx, pz - sz);
-              if (d < 2.8) {
+              if (d < 3.1) {
                 const nx = d > 0.01 ? (px - sx) / d : 1;
                 const nz = d > 0.01 ? (pz - sz) / d : 0;
-                px = sx + nx * 2.9;
-                pz = sz + nz * 2.9;
+                px = sx + nx * 3.2;
+                pz = sz + nz * 3.2;
               }
             }
           }
@@ -1717,42 +1883,68 @@ export function buildBossTowers(
             const sx = Math.sin(pa) * 21.0;
             const sz = Math.cos(pa) * 21.0;
             const d = Math.hypot(px - sx, pz - sz);
-            if (d < 2.8) {
+            if (d < 3.1) {
               const nx = d > 0.01 ? (px - sx) / d : 1;
               const nz = d > 0.01 ? (pz - sz) / d : 0;
-              px = sx + nx * 2.9;
-              pz = sz + nz * 2.9;
+              px = sx + nx * 3.2;
+              pz = sz + nz * 3.2;
             }
           }
         }
 
-        // Keep jumpable horizontal step distance [3.3m .. 4.35m] from previous pad in branch
+        // Enforce generous horizontal stride [4.6m .. 5.5m] center-to-center (3.2m pads => 1.4m-2.3m open gap)
         if (s > 0) {
           const dx = px - prevX;
           const dz = pz - prevZ;
           const dist = Math.hypot(dx, dz);
-          if (dist < 3.3 && dist > 0.01) {
-            px = prevX + (dx / dist) * 3.4;
-            pz = prevZ + (dz / dist) * 3.4;
-          } else if (dist > 4.4) {
-            px = prevX + (dx / dist) * 4.2;
-            pz = prevZ + (dz / dist) * 4.2;
+          if (dist < 4.6 && dist > 0.01) {
+            px = prevX + (dx / dist) * 4.8;
+            pz = prevZ + (dz / dist) * 4.8;
+          } else if (dist > 5.5) {
+            px = prevX + (dx / dist) * 5.25;
+            pz = prevZ + (dz / dist) * 5.25;
+          }
+        }
+
+        // Cross-branch clearance: push away from any earlier branch pad within 4.8m XZ and 3.8m Y
+        const nodeY = walkY + lvl * stepRise;
+        for (const other of placedLocal) {
+          if (other.branch === b) continue;
+          if (Math.abs(other.y - nodeY) >= 3.8) continue;
+          const d = Math.hypot(px - other.x, pz - other.z);
+          if (d < 4.8 && d > 0.01) {
+            const push = 4.9 - d;
+            px += ((px - other.x) / d) * push;
+            pz += ((pz - other.z) / d) * push;
+          }
+        }
+
+        // Re-clamp inside walls after nudge
+        if (isSquare) {
+          px = THREE.MathUtils.clamp(px, -padClamp, padClamp);
+          pz = THREE.MathUtils.clamp(pz, -padClamp, padClamp);
+        } else {
+          const rCur = Math.hypot(px, pz);
+          if (rCur > padClamp) {
+            px *= padClamp / rCur;
+            pz *= padClamp / rCur;
           }
         }
 
         prevX = px;
         prevZ = pz;
-        const movCand = s >= 2 && s <= 8 && s % 3 === 1;
+        placedLocal.push({ x: px, z: pz, y: nodeY, branch: b });
+        const movCand = s >= 2 && s <= 9 && s % 3 === 1;
         const moveAng = curveAng + Math.PI * 0.5;
         nodes.push({
           x: towerX + px,
-          topY: walkY + lvl * stepRise,
+          topY: nodeY,
           z: towerZ + pz,
-          w: 3.6,
-          d: 3.6,
+          w: 3.2,
+          d: 3.2,
           rotY: Math.atan2(ascendHole.cx - px, ascendHole.cz - pz),
-          ampX: movCand ? Math.cos(moveAng) * 1.15 : 0,
-          ampZ: movCand ? Math.sin(moveAng) * 1.15 : 0,
+          ampX: movCand ? Math.cos(moveAng) * 1.1 : 0,
+          ampZ: movCand ? Math.sin(moveAng) * 1.1 : 0,
           isMovingCandidate: movCand,
         });
 
@@ -1764,20 +1956,20 @@ export function buildBossTowers(
         }
       }
 
-      // 11th step bridging cleanly from branch end toward Central Golden Summit Hub
+      // 12th step bridging cleanly from branch end toward Central Golden Summit Hub
       const last = branchLasts[b];
       const toCenterX = ascendHole.cx - last.x;
       const toCenterZ = ascendHole.cz - last.z;
       const toDist = Math.hypot(toCenterX, toCenterZ) || 1;
-      const rimDist = Math.min(4.7, toDist * 0.52);
+      const rimDist = Math.min(5.0, toDist * 0.5);
       const rx = last.x + (toCenterX / toDist) * (toDist - rimDist);
       const rz = last.z + (toCenterZ / toDist) * (toDist - rimDist);
       nodes.push({
         x: towerX + rx,
-        topY: walkY + 13.05 * stepRise,
+        topY: walkY + 13.1 * stepRise,
         z: towerZ + rz,
-        w: 3.7,
-        d: 3.7,
+        w: 3.4,
+        d: 3.4,
         rotY: Math.atan2(toCenterX, toCenterZ),
         ampX: 0,
         ampZ: 0,
@@ -1785,19 +1977,19 @@ export function buildBossTowers(
       });
     }
 
-    // Add 1-2 mid-climb cross-bridges between neighboring branches so players can switch paths mid-climb
+    // Add up to 2 spacious mid-climb cross-bridges between neighboring branches when within comfortable reach
     let bridgesAdded = 0;
     for (let b = 0; b < branchMids.length - 1 && bridgesAdded < 2; b++) {
       const a = branchMids[b];
       const c = branchMids[b + 1];
       const d = Math.hypot(c.x - a.x, c.z - a.z);
-      if (d <= 9.2 && d >= 3.2) {
+      if (d <= 10.6 && d >= 6.8) {
         nodes.push({
           x: towerX + (a.x + c.x) * 0.5,
-          topY: walkY + ((a.lvl + c.lvl) * 0.5 + 0.3) * stepRise,
+          topY: walkY + ((a.lvl + c.lvl) * 0.5 + 0.35) * stepRise,
           z: towerZ + (a.z + c.z) * 0.5,
-          w: 3.5,
-          d: 3.5,
+          w: 3.2,
+          d: 3.2,
           rotY: Math.atan2(c.x - a.x, c.z - a.z),
           ampX: 0,
           ampZ: 0,
@@ -1810,7 +2002,7 @@ export function buildBossTowers(
     // Converging Golden Summit Hub inside ascendHole + rim-exit pad(s) to upper floor
     nodes.push({
       x: towerX + ascendHole.cx,
-      topY: walkY + 14.25 * stepRise,
+      topY: walkY + 14.2 * stepRise,
       z: towerZ + ascendHole.cz,
       w: 4.5,
       d: 4.5,
@@ -1820,7 +2012,6 @@ export function buildBossTowers(
       isMovingCandidate: false,
     });
     if (floor === 6) {
-      // Align exit pad directly with the Roof Hatch double door face
       let doorOffX = 0;
       let doorOffZ = 0;
       if (Math.abs(ascendHole.cz) >= Math.abs(ascendHole.cx)) {
@@ -1844,8 +2035,8 @@ export function buildBossTowers(
         x: towerX + ascendHole.cx - ascendHole.hw * 0.52,
         topY: walkY + 15.1 * stepRise,
         z: towerZ + ascendHole.cz,
-        w: 3.8,
-        d: 3.8,
+        w: 3.6,
+        d: 3.6,
         rotY: 0,
         ampX: 0,
         ampZ: 0,
@@ -1855,8 +2046,8 @@ export function buildBossTowers(
         x: towerX + ascendHole.cx + ascendHole.hw * 0.52,
         topY: walkY + 15.1 * stepRise,
         z: towerZ + ascendHole.cz,
-        w: 3.8,
-        d: 3.8,
+        w: 3.6,
+        d: 3.6,
         rotY: 0,
         ampX: 0,
         ampZ: 0,
@@ -1969,20 +2160,27 @@ export function buildBossTowers(
 
     const mirrorTint = new THREE.Color(0xcce7ff).lerp(new THREE.Color(altar.accentHex), 0.22);
     const wallMirrorMat = trackMat(
-      new THREE.MeshPhysicalMaterial({
+      new THREE.MeshStandardMaterial({
         color: mirrorTint,
         emissive: new THREE.Color(altar.accentHex),
-        emissiveIntensity: 0.16,
-        roughness: 0.08,
-        metalness: 0.88,
-        clearcoat: 1.0,
-        clearcoatRoughness: 0.06,
-        envMapIntensity: 1.9,
+        emissiveIntensity: 0.14,
+        roughness: 0.14,
+        metalness: 0.85,
+        envMapIntensity: 1.25,
         transparent: true,
-        opacity: 0.44,
+        opacity: 0.32,
         depthWrite: false,
+        side: THREE.DoubleSide,
       }),
     );
+
+    // Per-floor cullable interior groups (Floors 1..6) so exterior views skip all interior geometry
+    for (let fl = 1; fl <= TOWER_FLOORS - 1; fl++) {
+      const fg = new THREE.Group();
+      fg.visible = false;
+      towerGroup.add(fg);
+      floorInteriorGroups.set(floorKey(altar.id, fl), fg);
+    }
 
     if (square) {
       buildSquareTower(altar, gy, towerGroup, accentMat, stepRuneMat, wallMirrorMat);
@@ -1999,7 +2197,11 @@ export function buildBossTowers(
           : materials.treeRedwood;
     const windSpots = getTowerWindLiftSpots(altar);
     for (const sp of windSpots) {
-      buildWindLiftPad(towerGroup, sp, liftTrimMat, accentMat);
+      const parentGroup =
+        sp.sourceFloor >= 1 && sp.sourceFloor <= TOWER_FLOORS - 1
+          ? floorInteriorGroups.get(floorKey(altar.id, sp.sourceFloor)) ?? towerGroup
+          : towerGroup;
+      buildWindLiftPad(parentGroup, sp, liftTrimMat, accentMat);
     }
 
     // 7th Floor Rooftop Colossal Boss Altar Dais & Rest Arrival Rune Ring
@@ -2051,6 +2253,7 @@ export function buildBossTowers(
 
     const gateW = 7.6;
     const gateH = 6.8;
+    const extBatcher = new InstanceBatcher();
 
     for (let f = 0; f < TOWER_FLOORS - 1; f++) {
       const fy = gy + f * H;
@@ -2058,6 +2261,8 @@ export function buildBossTowers(
       const pillarW = f <= 1 ? 5.0 : f <= 3 ? 4.4 : 3.9;
       const wallLen = tierHw * 2 - pillarW;
       const sideWingLen = (wallLen - gateW) * 0.5;
+      const floorGroup = floorInteriorGroups.get(floorKey('golem', f + 1)) ?? towerGroup;
+      const floorBatcher = new InstanceBatcher();
 
       // 4 Battered Basalt & Brass Corner Pylons per tier floor
       for (const sx of [-1, 1]) {
@@ -2074,29 +2279,25 @@ export function buildBossTowers(
             true,
             true,
           );
-          addBox(
-            towerGroup,
+          extBatcher.addBox(
+            unitSlabGeo,
+            materials.golemSandstone,
             pillarW + 0.55,
             1.2,
             pillarW + 0.55,
             altar.x + sx * tierHw,
-            fy + H - 1.2,
+            fy + H - 0.6,
             altar.z + sz * tierHw,
-            materials.golemSandstone,
-            false,
-            false,
           );
-          addBox(
-            towerGroup,
+          extBatcher.addBox(
+            unitSlabGeo,
+            materials.brass,
             pillarW * 0.42,
             H - 2.0,
             pillarW + 0.35,
             altar.x + sx * tierHw,
-            fy + 1.0,
+            fy + 1.0 + (H - 2.0) * 0.5,
             altar.z + sz * tierHw,
-            materials.brass,
-            false,
-            false,
           );
         }
       }
@@ -2106,15 +2307,17 @@ export function buildBossTowers(
         const prevHw = getTowerTierWallExtent('golem', f - 1);
         const ledgeW = prevHw * 2 + 2.2;
         const ledgeD = Math.max(3.6, prevHw - tierHw + 2.4);
-        addBox(towerGroup, ledgeW, 1.35, ledgeD, altar.x, fy - 0.65, altar.z - prevHw + ledgeD * 0.5 - 0.6, materials.golemSandstone, false, false);
-        addBox(towerGroup, ledgeW, 1.35, ledgeD, altar.x, fy - 0.65, altar.z + prevHw - ledgeD * 0.5 + 0.6, materials.golemSandstone, false, false);
-        addBox(towerGroup, ledgeD, 1.35, ledgeW, altar.x - prevHw + ledgeD * 0.5 - 0.6, fy - 0.65, altar.z, materials.golemSandstone, false, false);
-        addBox(towerGroup, ledgeD, 1.35, ledgeW, altar.x + prevHw - ledgeD * 0.5 + 0.6, fy - 0.65, altar.z, materials.golemSandstone, false, false);
+        const ly = fy + 0.025;
+        extBatcher.addBox(unitSlabGeo, materials.golemSandstone, ledgeW, 1.35, ledgeD, altar.x, ly, altar.z - prevHw + ledgeD * 0.5 - 0.6);
+        extBatcher.addBox(unitSlabGeo, materials.golemSandstone, ledgeW, 1.35, ledgeD, altar.x, ly, altar.z + prevHw - ledgeD * 0.5 + 0.6);
+        extBatcher.addBox(unitSlabGeo, materials.golemSandstone, ledgeD, 1.35, ledgeW, altar.x - prevHw + ledgeD * 0.5 - 0.6, ly, altar.z);
+        extBatcher.addBox(unitSlabGeo, materials.golemSandstone, ledgeD, 1.35, ledgeW, altar.x + prevHw - ledgeD * 0.5 + 0.6, ly, altar.z);
         // Gilded solar conduit ring around the setback ledge
-        addBox(towerGroup, ledgeW + 0.4, 0.32, 0.35, altar.x, fy + 0.55, altar.z - prevHw - 0.5, materials.brass, false, false);
-        addBox(towerGroup, ledgeW + 0.4, 0.32, 0.35, altar.x, fy + 0.55, altar.z + prevHw + 0.5, materials.brass, false, false);
-        addBox(towerGroup, 0.35, 0.32, ledgeW + 0.4, altar.x - prevHw - 0.5, fy + 0.55, altar.z, materials.brass, false, false);
-        addBox(towerGroup, 0.35, 0.32, ledgeW + 0.4, altar.x + prevHw + 0.5, fy + 0.55, altar.z, materials.brass, false, false);
+        const ry = fy + 0.71;
+        extBatcher.addBox(unitSlabGeo, materials.brass, ledgeW + 0.4, 0.32, 0.35, altar.x, ry, altar.z - prevHw - 0.5);
+        extBatcher.addBox(unitSlabGeo, materials.brass, ledgeW + 0.4, 0.32, 0.35, altar.x, ry, altar.z + prevHw + 0.5);
+        extBatcher.addBox(unitSlabGeo, materials.brass, 0.35, 0.32, ledgeW + 0.4, altar.x - prevHw - 0.5, ry, altar.z);
+        extBatcher.addBox(unitSlabGeo, materials.brass, 0.35, 0.32, ledgeW + 0.4, altar.x + prevHw + 0.5, ry, altar.z);
       }
 
       const faces = [
@@ -2191,10 +2394,8 @@ export function buildBossTowers(
             const bx = wx - 3.2;
             const bz = wz + bSign * 5.6;
             addBox(towerGroup, 1.8, 3.2, 1.8, bx, fy, bz, materials.golemBasalt, true, false);
-            addBox(towerGroup, 1.2, 5.4, 1.2, bx, fy + 3.2, bz, materials.golemSandstone, false, false);
-            const flame = new THREE.Mesh(track(new THREE.OctahedronGeometry(0.62, 0)), accentMat);
-            flame.position.set(bx, fy + 9.25, bz);
-            towerGroup.add(flame);
+            extBatcher.addBox(unitSlabGeo, materials.golemSandstone, 1.2, 5.4, 1.2, bx, fy + 5.9, bz);
+            extBatcher.addBox(unitOctGeo, accentMat, 0.62, 0.62, 0.62, bx, fy + 9.25, bz);
             if (!isSoftwareGl) {
               lightAnchors.push({
                 x: bx,
@@ -2214,76 +2415,45 @@ export function buildBossTowers(
           addRotatedBox(towerGroup, wallLen, botH, 1.75, wx, fy, wz, face.rotY, materials.golemBasalt, true, true);
           addRotatedBox(towerGroup, wallLen, topH, 1.95, wx, fy + H - topH, wz, face.rotY, materials.golemSandstone, true, true);
           // Horizontal gilded solar conduit band on exterior entablature
-          addRotatedBox(towerGroup, wallLen + 0.4, 0.42, 2.15, wx, fy + H - topH + 0.35, wz, face.rotY, materials.brass, false, false);
+          extBatcher.addBox(unitSlabGeo, materials.brass, wallLen + 0.4, 0.42, 2.15, wx, fy + H - topH + 0.56, wz, face.rotY);
 
-          addRotatedBox(
-            towerGroup,
-            wallLen,
-            winH,
-            0.75,
-            wx,
-            fy + botH,
-            wz,
-            face.rotY,
-            wallMirrorMat,
-            true,
-            false,
-            false,
-          ).visible = false;
-          addRotatedBox(
-            towerGroup,
-            wallLen,
-            winH,
-            0.18,
-            wx,
-            fy + botH,
-            wz,
-            face.rotY,
-            wallMirrorMat,
-            false,
-            false,
-            false,
-          );
+          // Direct invisible collider + 2-triangle PlaneGeometry glass pane (no wasted invisible BoxGeometry mesh)
+          pushRotatedBoxCollider(wallLen, winH, 0.75, wx, fy + botH, wz, face.rotY);
+          extBatcher.addBox(unitPlaneGeo, wallMirrorMat, wallLen, winH, 1, wx, fy + botH + winH * 0.5, wz, face.rotY);
 
           const mullionSpan = tierHw >= 29 ? [-18, -9, 0, 9, 18] : tierHw >= 27 ? [-16, -8, 0, 8, 16] : [-14, -7, 0, 7, 14];
           for (const mOff of mullionSpan) {
-            addRotatedBox(
-              towerGroup,
+            extBatcher.addBox(
+              unitSlabGeo,
+              materials.golemSandstone,
               1.25,
               winH,
               1.1,
               wx + tangentX * mOff,
-              fy + botH,
+              fy + botH + winH * 0.5,
               wz + tangentZ * mOff,
               face.rotY,
-              materials.golemSandstone,
-              false,
-              true,
-              false,
             );
           }
-          addRotatedBox(
-            towerGroup,
+          extBatcher.addBox(
+            unitSlabGeo,
+            materials.golemBasalt,
             wallLen,
             0.85,
             1.0,
             wx,
-            fy + botH + winH * 0.52,
+            fy + botH + winH * 0.52 + 0.425,
             wz,
             face.rotY,
-            materials.golemBasalt,
-            false,
-            true,
-            false,
           );
         }
       }
 
-      // Interior structural columns with sandstone plinths & gilded brass capitals
+      // Interior structural columns with sandstone plinths & gilded brass capitals (culled with floor)
       for (const px of [-10.5, 10.5]) {
         for (const pz of [-10.5, 10.5]) {
           addBox(
-            towerGroup,
+            floorGroup,
             1.95,
             H - slabT,
             1.95,
@@ -2295,34 +2465,29 @@ export function buildBossTowers(
             true,
             false,
           );
-          addBox(
-            towerGroup,
+          floorBatcher.addBox(
+            unitSlabGeo,
+            materials.golemSandstone,
             2.5,
             1.35,
             2.5,
             altar.x + px,
-            fy + slabT,
+            fy + slabT + 0.675,
             altar.z + pz,
-            materials.golemSandstone,
-            false,
-            false,
-            false,
           );
-          addBox(
-            towerGroup,
+          floorBatcher.addBox(
+            unitSlabGeo,
+            materials.brass,
             2.65,
             0.65,
             2.65,
             altar.x + px,
-            fy + H - 0.7,
+            fy + H - 0.375,
             altar.z + pz,
-            materials.brass,
-            false,
-            false,
-            false,
           );
         }
       }
+      floorBatcher.flush(floorGroup);
     }
 
     // Floor 1 Solid Basalt Slab
@@ -2361,10 +2526,11 @@ export function buildBossTowers(
 
       addExtrudedFloor(towerGroup, shape, slabT, altar.x, fy, altar.z, mat, 4);
       pushSquareFloorSlabWithHole(innerB, fy, fy + slabT, altar.x, altar.z, hole);
-      addShaftHoleFrame(towerGroup, altar.x, fy + slabT, altar.z, hole, stepRuneMat);
+      const fg = floorInteriorGroups.get(floorKey('golem', f + 1)) ?? towerGroup;
+      addShaftHoleFrame(fg, altar.x, fy + slabT, altar.z, hole, stepRuneMat);
     }
 
-    // Randomized 3-5 Branching Climbs + Open Arenas + Rest Landings across Floors 1..6 (Ziggurat)
+    // Spacious Branching Climbs + Decluttered Arenas + Rest Landings across Floors 1..6 (Ziggurat)
     for (let f = 0; f < TOWER_FLOORS - 1; f++) {
       const floorNum = f + 1;
       const walkY = gy + f * H + slabT;
@@ -2372,10 +2538,11 @@ export function buildBossTowers(
       const dropHole = f > 0 ? holes[f - 1] : null;
       const restLanding = getTowerRestLanding(altar, floorNum);
       const rng = createTowerRng(9011 + f * 317 + altar.id.charCodeAt(0) * 13);
+      const floorGroup = floorInteriorGroups.get(floorKey('golem', floorNum)) ?? towerGroup;
 
       // Rest Landing Sanctuary Dais
       buildRestLandingDais(
-        towerGroup,
+        floorGroup,
         restLanding.x,
         walkY,
         restLanding.z,
@@ -2404,7 +2571,7 @@ export function buildBossTowers(
         const n = initialNodes[k] ?? initialNodes[initialNodes.length - 1];
         const isSummit = k >= initialNodes.length - 3 && k < initialNodes.length;
         const slot = addTrapPad(
-          towerGroup,
+          floorGroup,
           altar.id,
           altar.x,
           altar.z,
@@ -2432,7 +2599,7 @@ export function buildBossTowers(
       const chestSpots = getTowerFloorChestSpots(altar, f);
       for (const sp of chestSpots) {
         buildChestDais(
-          towerGroup,
+          floorGroup,
           sp.x,
           walkY,
           sp.z,
@@ -2447,17 +2614,12 @@ export function buildBossTowers(
       const tierInnerLimit = getTowerTierWallExtent('golem', f) - 4.2;
       const isBlockedSpot = (lx: number, lz: number, padRadius: number): boolean => {
         if (Math.abs(lx) > tierInnerLimit || Math.abs(lz) > tierInnerLimit) return true;
-        // Ground-floor entry gate corridor (-X face)
         if (f === 0 && lx < -14.5 && Math.abs(lz) < 8.5) return true;
-        // Safe Rest Landing zone (completely hazard & obstacle free)
         if (Math.hypot(lx - restLanding.lx, lz - restLanding.lz) < TOWER_REST_LANDING_RADIUS + 1.5 + padRadius) {
           return true;
         }
-        // Floor drop-hole from floor f - 1
         if (isInsideHoleRect(lx, lz, dropHole, padRadius + 1.0)) return true;
-        // Ascending branching climb shaft
         if (isInsideHoleRect(lx, lz, ascendHole, padRadius + 3.5)) return true;
-        // Four structural pillars (±10.5, ±10.5)
         if (Math.abs(Math.abs(lx) - 10.5) < 2.2 + padRadius && Math.abs(Math.abs(lz) - 10.5) < 2.2 + padRadius) return true;
         for (const sp of chestSpots) {
           if (Math.hypot(lx - sp.lx, lz - sp.lz) < 4.5 + padRadius) return true;
@@ -2465,22 +2627,22 @@ export function buildBossTowers(
         return false;
       };
 
-      // Sculpted sandstone/basalt terraces & cover plinths inside current tier bounds
+      // Sculpted sandstone/basalt terraces & cover plinths (decluttered)
       const placedBlocks: Array<[number, number]> = [];
       let blockAttempts = 0;
       const spanRange = tierInnerLimit * 1.75;
-      while (placedBlocks.length < 13 && blockAttempts < 90) {
+      while (placedBlocks.length < 8 && blockAttempts < 70) {
         blockAttempts++;
         const bx = (rng() - 0.5) * spanRange;
         const bz = (rng() - 0.5) * spanRange;
-        if (isBlockedSpot(bx, bz, 2.8)) continue;
-        if (placedBlocks.some(([ox, oz]) => Math.hypot(bx - ox, bz - oz) < 5.2)) continue;
+        if (isBlockedSpot(bx, bz, 3.0)) continue;
+        if (placedBlocks.some(([ox, oz]) => Math.hypot(bx - ox, bz - oz) < 6.5)) continue;
         placedBlocks.push([bx, bz]);
         const tier = placedBlocks.length % 3;
         const bw = tier === 0 ? 4.4 : tier === 1 ? 3.2 : 2.1;
         const bh = tier === 0 ? 0.52 : tier === 1 ? 0.85 : 1.35;
         addBox(
-          towerGroup,
+          floorGroup,
           bw,
           bh,
           bw,
@@ -2494,7 +2656,7 @@ export function buildBossTowers(
         );
       }
 
-      // Arena floor-hazard trap pads
+      // Arena floor-hazard trap pads (decluttered)
       const floorCandidates: Array<[number, number]> = [
         [-17, -15], [-6, -17], [6, -17], [17, -15],
         [-18, 0], [0, -6], [0, 6], [18, 0],
@@ -2505,15 +2667,15 @@ export function buildBossTowers(
       let floorTrapIdx = 0;
       const placedHazards: Array<[number, number]> = [];
       for (const [fx, fz] of floorCandidates) {
-        if (floorTrapIdx >= 10) break;
+        if (floorTrapIdx >= 7) break;
         const jx = THREE.MathUtils.clamp(fx + (rng() - 0.5) * 2.0, -tierInnerLimit + 1, tierInnerLimit - 1);
         const jz = THREE.MathUtils.clamp(fz + (rng() - 0.5) * 2.0, -tierInnerLimit + 1, tierInnerLimit - 1);
-        if (isBlockedSpot(jx, jz, 2.7)) continue;
-        if (placedBlocks.some(([ox, oz]) => Math.hypot(jx - ox, jz - oz) < 4.5)) continue;
-        if (placedHazards.some(([hx, hz]) => Math.hypot(jx - hx, jz - hz) < 6.4)) continue;
+        if (isBlockedSpot(jx, jz, 2.9)) continue;
+        if (placedBlocks.some(([ox, oz]) => Math.hypot(jx - ox, jz - oz) < 5.0)) continue;
+        if (placedHazards.some(([hx, hz]) => Math.hypot(jx - hx, jz - hz) < 7.8)) continue;
         placedHazards.push([jx, jz]);
         addTrapPad(
-          towerGroup,
+          floorGroup,
           altar.id,
           altar.x,
           altar.z,
@@ -2571,36 +2733,24 @@ export function buildBossTowers(
       materials.golemSandstone,
     );
 
-    // Underside Diagonal Corbel Struts supporting the cantilevered F7 deck
+    // Underside Diagonal Corbel Struts supporting the cantilevered F7 deck (batched)
     const corbelOffsets = [-21, -7, 7, 21];
     for (const side of [-1, 1]) {
       for (const off of corbelOffsets) {
-        const bracketGeo = track(new THREE.BoxGeometry(1.4, 1.5, 8.8));
-        const bNS = new THREE.Mesh(bracketGeo, materials.golemSandstone);
-        bNS.position.set(altar.x + off, roofBaseY - 1.4, altar.z + side * 27.8);
-        bNS.rotation.x = -side * 0.42;
-        towerGroup.add(bNS);
-
-        const bEW = new THREE.Mesh(bracketGeo, materials.golemSandstone);
-        bEW.position.set(altar.x + side * 27.8, roofBaseY - 1.4, altar.z + off);
-        bEW.rotation.order = 'YXZ';
-        bEW.rotation.y = Math.PI * 0.5;
-        bEW.rotation.x = -side * 0.42;
-        towerGroup.add(bEW);
+        extBatcher.addBox(unitSlabGeo, materials.golemSandstone, 1.4, 1.5, 8.8, altar.x + off, roofBaseY - 1.4, altar.z + side * 27.8, 0, -side * 0.42, 0);
+        extBatcher.addBox(unitSlabGeo, materials.golemSandstone, 1.4, 1.5, 8.8, altar.x + side * 27.8, roofBaseY - 1.4, altar.z + off, Math.PI * 0.5, -side * 0.42, 0);
       }
     }
 
-    // 4 Corner Solar Obelisks with hovering golden crystals on F7
+    // 4 Corner Solar Obelisks with hovering golden crystals on F7 (batched shafts/caps/crystals)
     for (const sx of [-1, 1]) {
       for (const sz of [-1, 1]) {
         const ox = altar.x + sx * (rhw - 1.8);
         const oz = altar.z + sz * (rhw - 1.8);
         addBox(towerGroup, 3.2, 2.2, 3.2, ox, roofWalkY, oz, materials.golemBasalt, true, false);
-        addCylinder(towerGroup, 0.75, 1.4, 10.5, 4, ox, roofWalkY + 2.2, oz, materials.golemSandstone, false, false);
-        addCylinder(towerGroup, 1.15, 1.15, 0.45, 4, ox, roofWalkY + 7.2, oz, materials.brass, false, false);
-        const obCrystal = new THREE.Mesh(track(new THREE.OctahedronGeometry(0.85, 0)), accentMat);
-        obCrystal.position.set(ox, roofWalkY + 14.0, oz);
-        towerGroup.add(obCrystal);
+        extBatcher.addBox(unitCyl4Geo, materials.golemSandstone, 1.07, 10.5, 1.07, ox, roofWalkY + 7.45, oz);
+        extBatcher.addBox(unitCyl4Geo, materials.brass, 1.15, 0.45, 1.15, ox, roofWalkY + 7.425, oz);
+        extBatcher.addBox(unitOctGeo, accentMat, 0.85, 0.85, 0.85, ox, roofWalkY + 14.0, oz);
       }
     }
 
@@ -2610,11 +2760,12 @@ export function buildBossTowers(
     addBox(towerGroup, 1.1, pH, rhw * 2, altar.x - rhw + 0.55, roofWalkY, altar.z, materials.golemSandstone, true, true, false);
     addBox(towerGroup, 1.1, pH, rhw * 2, altar.x + rhw - 0.55, roofWalkY, altar.z, materials.golemSandstone, true, true, false);
     for (let m = -26.0; m <= 26.0; m += 5.2) {
-      addBox(towerGroup, 2.1, 1.25, 1.15, altar.x + m, roofWalkY + pH, altar.z - rhw + 0.55, materials.golemBasalt, false, false);
-      addBox(towerGroup, 2.1, 1.25, 1.15, altar.x + m, roofWalkY + pH, altar.z + rhw - 0.55, materials.golemBasalt, false, false);
-      addBox(towerGroup, 1.15, 1.25, 2.1, altar.x - rhw + 0.55, roofWalkY + pH, altar.z + m, materials.golemBasalt, false, false);
-      addBox(towerGroup, 1.15, 1.25, 2.1, altar.x + rhw - 0.55, roofWalkY + pH, altar.z + m, materials.golemBasalt, false, false);
+      extBatcher.addBox(unitSlabGeo, materials.golemBasalt, 2.1, 1.25, 1.15, altar.x + m, roofWalkY + pH + 0.625, altar.z - rhw + 0.55);
+      extBatcher.addBox(unitSlabGeo, materials.golemBasalt, 2.1, 1.25, 1.15, altar.x + m, roofWalkY + pH + 0.625, altar.z + rhw - 0.55);
+      extBatcher.addBox(unitSlabGeo, materials.golemBasalt, 1.15, 1.25, 2.1, altar.x - rhw + 0.55, roofWalkY + pH + 0.625, altar.z + m);
+      extBatcher.addBox(unitSlabGeo, materials.golemBasalt, 1.15, 1.25, 2.1, altar.x + rhw - 0.55, roofWalkY + pH + 0.625, altar.z + m);
     }
+    extBatcher.flush(towerGroup);
   }
 
   function buildCircularTower(
@@ -2642,6 +2793,7 @@ export function buildBossTowers(
     const gateH = 6.8;
     const treeCanopyMatrices: THREE.Matrix4[] = [];
     const dummyObj = new THREE.Object3D();
+    const extBatcher = new InstanceBatcher();
 
     for (let f = 0; f < TOWER_FLOORS - 1; f++) {
       const fy = gy + f * H;
@@ -2649,6 +2801,8 @@ export function buildBossTowers(
       const chordW = 2 * tierR * Math.sin(segAng * 0.5) + 1.2;
       const bayChordW = 2 * tierR * Math.sin(segAng * 0.5) - 2.6;
       const sideWingLen = (chordW - gateW) * 0.5;
+      const floorGroup = floorInteriorGroups.get(floorKey(altar.id, f + 1)) ?? towerGroup;
+      const floorBatcher = new InstanceBatcher();
 
       // Exterior biome silhouette accents per floor
       for (let i = 0; i < segs; i++) {
@@ -2677,77 +2831,77 @@ export function buildBossTowers(
         );
 
         if (isDeer) {
-          // Giant Deer Tower: Sweeping 2-part timber + brass stag-horn ribs & pavilion eaves
           if (f === 1 || f === 3 || f === 5) {
-            const eave = addRotatedBox(
-              towerGroup,
+            extBatcher.addBox(
+              unitSlabGeo,
+              materials.deerCedar,
               chordW + 2.4,
               1.1,
               4.6,
               altar.x + Math.sin(ang) * (tierR + 1.7),
-              fy + H - 1.25,
+              fy + H - 0.7,
               altar.z + Math.cos(ang) * (tierR + 1.7),
               ang,
-              materials.deerCedar,
-              false,
-              false,
-              false,
+              0.22,
+              0,
             );
-            eave.rotation.order = 'YXZ';
-            eave.rotation.x = 0.22;
           }
           if (i % 2 === 0) {
-            // Sweeping exterior antler horn springing outward from pilaster
-            const hornMesh = new THREE.Mesh(track(new THREE.BoxGeometry(0.95, 9.8, 0.95)), materials.deerCedar);
-            hornMesh.position.set(
+            extBatcher.addBox(
+              unitSlabGeo,
+              materials.deerCedar,
+              0.95,
+              9.8,
+              0.95,
               altar.x + Math.sin(pAng) * (tierR + 3.1),
               fy + H * 0.62,
               altar.z + Math.cos(pAng) * (tierR + 3.1),
+              pAng,
+              0.46,
+              0,
             );
-            hornMesh.rotation.order = 'YXZ';
-            hornMesh.rotation.y = pAng;
-            hornMesh.rotation.x = 0.46;
-            towerGroup.add(hornMesh);
-
-            const brassTip = new THREE.Mesh(track(new THREE.ConeGeometry(0.55, 2.2, 6)), materials.brass);
-            brassTip.position.set(
+            extBatcher.addBox(
+              unitConeGeo,
+              materials.brass,
+              0.55,
+              2.2,
+              0.55,
               altar.x + Math.sin(pAng) * (tierR + 5.3),
               fy + H * 0.62 + 4.9,
               altar.z + Math.cos(pAng) * (tierR + 5.3),
+              pAng,
+              0.3,
+              0,
             );
-            brassTip.rotation.order = 'YXZ';
-            brassTip.rotation.y = pAng;
-            brassTip.rotation.x = 0.3;
-            towerGroup.add(brassTip);
           }
         } else {
-          // Giant Tree Tower: Flared ground buttresses, glowing emerald sap veins & clustered canopy foliage
           if (f === 0) {
-            const buttress = new THREE.Mesh(
-              track(new THREE.BoxGeometry(3.2, 20.5, 9.5)),
+            extBatcher.addBox(
+              unitSlabGeo,
               materials.treeRedwood,
-            );
-            buttress.position.set(
+              3.2,
+              20.5,
+              9.5,
               altar.x + Math.sin(pAng) * (tierR + 3.8),
               fy + 8.2,
               altar.z + Math.cos(pAng) * (tierR + 3.8),
+              pAng,
+              -0.34,
+              0,
             );
-            buttress.rotation.order = 'YXZ';
-            buttress.rotation.y = pAng;
-            buttress.rotation.x = -0.34;
-            towerGroup.add(buttress);
           }
-          // Glowing emerald sap vein inset into bark ribs
-          const sapStrip = new THREE.Mesh(track(new THREE.BoxGeometry(0.42, H - 3.0, 0.35)), stepRuneMat);
-          sapStrip.position.set(
+          extBatcher.addBox(
+            unitSlabGeo,
+            stepRuneMat,
+            0.42,
+            H - 3.0,
+            0.35,
             altar.x + Math.sin(pAng) * (tierR + 2.35),
             fy + H * 0.5,
             altar.z + Math.cos(pAng) * (tierR + 2.35),
+            pAng,
           );
-          sapStrip.rotation.y = pAng;
-          towerGroup.add(sapStrip);
 
-          // Lush mid-trunk & upper crown foliage clusters along tiers 2, 4, 5
           if (f === 1 || f === 3 || f === 4 || f === 5) {
             const fRad = tierR + 3.2;
             dummyObj.position.set(
@@ -2806,25 +2960,24 @@ export function buildBossTowers(
           );
           addAutoDoubleDoor(towerGroup, wx, fy + slabT, wz, ang, gateW - 0.2, gateH - 0.6, 10.5, accentMat, true);
 
-          // Biome Gate Arch Crown (Antler Arch for Deer, Twin Gnarled Trunks for Tree)
           for (const bSign of [-1, 1]) {
             const bx = wx + Math.sin(ang) * 3.0 + tangentX * bSign * 5.2;
             const bz = wz + Math.cos(ang) * 3.0 + tangentZ * bSign * 5.2;
             addBox(towerGroup, 1.35, 3.0, 1.35, bx, fy, bz, wallTrimMat, true, false);
-            const flame = new THREE.Mesh(track(new THREE.OctahedronGeometry(0.58, 0)), accentMat);
-            flame.position.set(bx, fy + 3.6, bz);
-            towerGroup.add(flame);
-
-            const archHorn = new THREE.Mesh(track(new THREE.BoxGeometry(0.85, 7.2, 0.85)), wallTrimMat);
-            archHorn.position.set(
+            extBatcher.addBox(unitOctGeo, accentMat, 0.58, 0.58, 0.58, bx, fy + 3.6, bz);
+            extBatcher.addBox(
+              unitSlabGeo,
+              wallTrimMat,
+              0.85,
+              7.2,
+              0.85,
               wx + Math.sin(ang) * 1.4 + tangentX * bSign * 4.4,
               fy + gateH + 2.6,
               wz + Math.cos(ang) * 1.4 + tangentZ * bSign * 4.4,
+              ang,
+              0,
+              bSign * 0.42,
             );
-            archHorn.rotation.order = 'YXZ';
-            archHorn.rotation.y = ang;
-            archHorn.rotation.z = bSign * 0.42;
-            towerGroup.add(archHorn);
 
             if (!isSoftwareGl) {
               lightAnchors.push({
@@ -2844,75 +2997,45 @@ export function buildBossTowers(
           const winH = H - botH - topH;
           addRotatedBox(towerGroup, bayChordW, botH, 1.65, wx, fy, wz, ang, wallBaseMat, true, true);
           addRotatedBox(towerGroup, bayChordW, topH, 1.85, wx, fy + H - topH, wz, ang, wallBaseMat, true, true);
-          addRotatedBox(
-            towerGroup,
-            chordW,
-            winH,
-            0.75,
-            wx,
-            fy + botH,
-            wz,
-            ang,
-            wallMirrorMat,
-            true,
-            false,
-            false,
-          ).visible = false;
-          addRotatedBox(
-            towerGroup,
-            bayChordW,
-            winH,
-            0.18,
-            wx,
-            fy + botH,
-            wz,
-            ang,
-            wallMirrorMat,
-            false,
-            false,
-            false,
-          );
+
+          // Direct invisible collider + 2-triangle PlaneGeometry glass pane
+          pushRotatedBoxCollider(chordW, winH, 0.75, wx, fy + botH, wz, ang);
+          extBatcher.addBox(unitPlaneGeo, wallMirrorMat, bayChordW, winH, 1, wx, fy + botH + winH * 0.5, wz, ang);
 
           for (const mOff of [-5.2, 0, 5.2]) {
-            addRotatedBox(
-              towerGroup,
+            extBatcher.addBox(
+              unitSlabGeo,
+              wallTrimMat,
               1.05,
               winH,
               0.95,
               wx + tangentX * mOff,
-              fy + botH,
+              fy + botH + winH * 0.5,
               wz + tangentZ * mOff,
               ang,
-              wallTrimMat,
-              false,
-              true,
-              false,
             );
           }
-          addRotatedBox(
-            towerGroup,
+          extBatcher.addBox(
+            unitSlabGeo,
+            wallTrimMat,
             bayChordW,
             0.8,
             0.9,
             wx,
-            fy + botH + winH * 0.52,
+            fy + botH + winH * 0.52 + 0.4,
             wz,
             ang,
-            wallTrimMat,
-            false,
-            true,
-            false,
           );
         }
       }
 
-      // 8 Interior Structural Pillars with Biome Collars & Arches at r = 21m
+      // 8 Interior Structural Pillars with Biome Collars & Arches at r = 21m (culled with floor)
       for (let p = 0; p < 8; p++) {
         const pa = p * (Math.PI * 0.25) + 0.15;
         const px = altar.x + Math.sin(pa) * 21.0;
         const pz = altar.z + Math.cos(pa) * 21.0;
         addRotatedBox(
-          towerGroup,
+          floorGroup,
           1.9,
           H - slabT,
           1.9,
@@ -2926,23 +3049,28 @@ export function buildBossTowers(
           false,
         );
         if (isDeer) {
-          addRotatedBox(towerGroup, 2.4, 0.45, 2.4, px, fy + H * 0.65, pz, pa, materials.brass, false, false, false);
-          const sconce = new THREE.Mesh(track(new THREE.BoxGeometry(0.45, 0.75, 0.45)), lanternGlowMat);
-          sconce.position.set(px + Math.sin(pa) * 1.1, fy + 4.4, pz + Math.cos(pa) * 1.1);
-          towerGroup.add(sconce);
+          floorBatcher.addBox(unitSlabGeo, materials.brass, 2.4, 0.45, 2.4, px, fy + H * 0.65 + 0.225, pz, pa);
+          floorBatcher.addBox(unitSlabGeo, lanternGlowMat, 0.45, 0.75, 0.45, px + Math.sin(pa) * 1.1, fy + 4.4, pz + Math.cos(pa) * 1.1);
         } else {
-          // Living root-arch bracing extending upward from bark trunks
-          const rootBrace = new THREE.Mesh(track(new THREE.BoxGeometry(1.1, 6.2, 1.1)), materials.treeRedwood);
-          rootBrace.position.set(px - Math.sin(pa) * 2.1, fy + H - 2.6, pz - Math.cos(pa) * 2.1);
-          rootBrace.rotation.order = 'YXZ';
-          rootBrace.rotation.y = pa;
-          rootBrace.rotation.x = -0.58;
-          towerGroup.add(rootBrace);
+          floorBatcher.addBox(
+            unitSlabGeo,
+            materials.treeRedwood,
+            1.1,
+            6.2,
+            1.1,
+            px - Math.sin(pa) * 2.1,
+            fy + H - 2.6,
+            pz - Math.cos(pa) * 2.1,
+            pa,
+            -0.58,
+            0,
+          );
         }
       }
+      floorBatcher.flush(floorGroup);
     }
 
-    addCylinder(towerGroup, R + 0.8, R + 0.8, slabT, 36, altar.x, gy, altar.z, wallBaseMat, true, true);
+    addCylinder(towerGroup, R + 0.8, R + 0.8, slabT, 20, altar.x, gy, altar.z, wallBaseMat, true, true);
 
     const holes = getTowerFloorShaftHoles(altar.id);
     const gateAng = gateSegIdx * segAng;
@@ -2978,12 +3106,13 @@ export function buildBossTowers(
       holePath.closePath();
       floorShape.holes.push(holePath);
 
-      addExtrudedFloor(towerGroup, floorShape, slabT, altar.x, fy, altar.z, mat, 32);
+      addExtrudedFloor(towerGroup, floorShape, slabT, altar.x, fy, altar.z, mat, 20);
       pushCircularFloorSlabWithHole(rOuter, fy, fy + slabT, altar.x, altar.z, hole);
-      addShaftHoleFrame(towerGroup, altar.x, fy + slabT, altar.z, hole, stepRuneMat);
+      const fg = floorInteriorGroups.get(floorKey(altar.id, f + 1)) ?? towerGroup;
+      addShaftHoleFrame(fg, altar.x, fy + slabT, altar.z, hole, stepRuneMat);
     }
 
-    // Randomized 3-5 Branching Climbs + Open Arenas + Rest Landings across Floors 1..6 (Circular Towers)
+    // Spacious Branching Climbs + Decluttered Arenas + Rest Landings across Floors 1..6 (Circular Towers)
     for (let f = 0; f < TOWER_FLOORS - 1; f++) {
       const floorNum = f + 1;
       const walkY = gy + f * H + slabT;
@@ -2991,10 +3120,11 @@ export function buildBossTowers(
       const dropHole = f > 0 ? holes[f - 1] : null;
       const restLanding = getTowerRestLanding(altar, floorNum);
       const rng = createTowerRng(7703 + f * 419 + altar.id.charCodeAt(0) * 19);
+      const floorGroup = floorInteriorGroups.get(floorKey(altar.id, floorNum)) ?? towerGroup;
 
       if (f === 0) {
         addFloorRunner(
-          towerGroup,
+          floorGroup,
           altar.x + gateDirX * 53.5,
           altar.z + gateDirZ * 53.5,
           altar.x + gateDirX * 48.0,
@@ -3006,7 +3136,7 @@ export function buildBossTowers(
       }
 
       // Hazard-free Sanctuary Rest Landing Dais
-      buildRestLandingDais(towerGroup, restLanding.x, walkY, restLanding.z, wallTrimMat, accentMat);
+      buildRestLandingDais(floorGroup, restLanding.x, walkY, restLanding.z, wallTrimMat, accentMat);
 
       const desc: FloorClimbLayoutDescriptor = {
         bossType: altar.id,
@@ -3029,7 +3159,7 @@ export function buildBossTowers(
         const n = initialNodes[k] ?? initialNodes[initialNodes.length - 1];
         const isSummit = k >= initialNodes.length - 3 && k < initialNodes.length;
         const slot = addTrapPad(
-          towerGroup,
+          floorGroup,
           altar.id,
           altar.x,
           altar.z,
@@ -3060,16 +3190,16 @@ export function buildBossTowers(
         isInsideHoleRect(0, 0, ascendHole, 9.0) ||
         Math.hypot(restLanding.lx, restLanding.lz) < 10.5;
       if (!centerOccupied) {
-        addCylinder(towerGroup, 5.2, 5.6, 0.52, 16, altar.x, walkY, altar.z, wallBaseMat, true, false, false);
-        addCylinder(towerGroup, 2.7, 3.1, 0.52, 12, altar.x, walkY + 0.52, altar.z, wallTrimMat, true, false, false);
-        addCylinder(towerGroup, 0.85, 1.0, 2.4, 8, altar.x, walkY + 1.04, altar.z, stepRuneMat, true, false, false);
+        addCylinder(floorGroup, 5.2, 5.6, 0.52, 14, altar.x, walkY, altar.z, wallBaseMat, true, false, false);
+        addCylinder(floorGroup, 2.7, 3.1, 0.52, 10, altar.x, walkY + 0.52, altar.z, wallTrimMat, true, false, false);
+        addCylinder(floorGroup, 0.85, 1.0, 2.4, 8, altar.x, walkY + 1.04, altar.z, stepRuneMat, true, false, false);
       }
 
       // Open stepped treasure chest daises
       const chestSpots = getTowerFloorChestSpots(altar, f);
       for (const sp of chestSpots) {
         buildChestDais(
-          towerGroup,
+          floorGroup,
           sp.x,
           walkY,
           sp.z,
@@ -3086,20 +3216,16 @@ export function buildBossTowers(
         const rad = Math.hypot(lx, lz);
         if (rad > tierInnerR - padR) return true;
         if (!centerOccupied && rad < 7.5 + padR) return true;
-        // Rest Landing sanctuary clear zone
         if (Math.hypot(lx - restLanding.lx, lz - restLanding.lz) < TOWER_REST_LANDING_RADIUS + 1.5 + padR) {
           return true;
         }
-        // Entry doorway sector on Ground floor
         if (f === 0 && rad > 40.0 && Math.hypot(lx - gateDirX * 50, lz - gateDirZ * 50) < 10.5 + padR) {
           return true;
         }
-        // 8 inner columns at r = 21m
         for (let p = 0; p < 8; p++) {
           const pa = p * (Math.PI * 0.25) + 0.15;
           if (Math.hypot(lx - Math.sin(pa) * 21.0, lz - Math.cos(pa) * 21.0) < 2.2 + padR) return true;
         }
-        // Drop hole & ascending shaft clear zones
         if (isInsideHoleRect(lx, lz, dropHole, padR + 1.2)) return true;
         if (isInsideHoleRect(lx, lz, ascendHole, padR + 3.6)) return true;
         for (const sp of chestSpots) {
@@ -3108,23 +3234,23 @@ export function buildBossTowers(
         return false;
       };
 
-      // Sculpted concentric architectural biome plinths
+      // Sculpted concentric architectural biome plinths (decluttered)
       const placedBlocks: Array<[number, number]> = [];
       let blockTries = 0;
-      while (placedBlocks.length < 14 && blockTries < 90) {
+      while (placedBlocks.length < 8 && blockTries < 70) {
         blockTries++;
         const ang = rng() * Math.PI * 2;
         const rad = 11.0 + rng() * Math.max(12.0, tierInnerR - 14.0);
         const bx = Math.sin(ang) * rad;
         const bz = Math.cos(ang) * rad;
-        if (isPolarBlocked(bx, bz, 2.8)) continue;
-        if (placedBlocks.some(([ox, oz]) => Math.hypot(bx - ox, bz - oz) < 6.0)) continue;
+        if (isPolarBlocked(bx, bz, 3.0)) continue;
+        if (placedBlocks.some(([ox, oz]) => Math.hypot(bx - ox, bz - oz) < 7.5)) continue;
         placedBlocks.push([bx, bz]);
         const tier = placedBlocks.length % 3;
         const bw = tier === 0 ? 4.6 : tier === 1 ? 3.2 : 2.1;
         const bh = tier === 0 ? 0.52 : tier === 1 ? 0.85 : 1.35;
         addRotatedBox(
-          towerGroup,
+          floorGroup,
           bw,
           bh,
           bw,
@@ -3139,22 +3265,22 @@ export function buildBossTowers(
         );
       }
 
-      // Arena floor-hazard trap pads scaled inside tierInnerR
+      // Arena floor-hazard trap pads (decluttered)
       let floorTrapIdx = 0;
       const placedHazards: Array<[number, number]> = [];
       const outerRingR = Math.min(41.5, tierInnerR - 3.5);
-      for (let pass = 0; pass < 3 && floorTrapIdx < 10; pass++) {
-        const ringRad = pass === 0 ? 15.0 : pass === 1 ? 28.0 : outerRingR;
-        for (let s = 0; s < 16 && floorTrapIdx < 10; s += 2) {
+      for (let pass = 0; pass < 3 && floorTrapIdx < 7; pass++) {
+        const ringRad = pass === 0 ? 16.0 : pass === 1 ? 29.0 : outerRingR;
+        for (let s = 0; s < 16 && floorTrapIdx < 7; s += 2) {
           const ang = (s + (pass % 2)) * segAng;
           const hx = Math.sin(ang) * ringRad;
           const hz = Math.cos(ang) * ringRad;
-          if (isPolarBlocked(hx, hz, 2.7)) continue;
-          if (placedBlocks.some(([ox, oz]) => Math.hypot(hx - ox, hz - oz) < 4.5)) continue;
-          if (placedHazards.some(([px, pz]) => Math.hypot(hx - px, hz - pz) < 7.0)) continue;
+          if (isPolarBlocked(hx, hz, 2.9)) continue;
+          if (placedBlocks.some(([ox, oz]) => Math.hypot(hx - ox, hz - oz) < 5.0)) continue;
+          if (placedHazards.some(([px, pz]) => Math.hypot(hx - px, hz - pz) < 8.5)) continue;
           placedHazards.push([hx, hz]);
           addTrapPad(
-            towerGroup,
+            floorGroup,
             altar.id,
             altar.x,
             altar.z,
@@ -3196,7 +3322,7 @@ export function buildBossTowers(
       hatchHole.lineTo(roofHole.cx - roofHole.hw, -(roofHole.cz + roofHole.hd));
       hatchHole.closePath();
       roofShape.holes.push(hatchHole);
-      addExtrudedFloor(towerGroup, roofShape, slabT, altar.x, roofBaseY, altar.z, wallBaseMat, 36);
+      addExtrudedFloor(towerGroup, roofShape, slabT, altar.x, roofBaseY, altar.z, wallBaseMat, 20);
     }
 
     pushCircularFloorSlabWithHole(55.8, roofBaseY, roofBaseY + slabT, altar.x, altar.z, roofHole);
@@ -3211,74 +3337,76 @@ export function buildBossTowers(
       wallTrimMat,
     );
 
-    // Underside Deck Support Ribs bridging F6 wall -> F7 roof edge
+    // Underside Deck Support Ribs bridging F6 wall -> F7 roof edge (batched)
     const f6WallR = getTowerTierWallExtent(altar.id, 5);
     for (let i = 0; i < 16; i++) {
       const a = i * segAng;
       const midR = (f6WallR + 55.2) * 0.5;
-      const strut = new THREE.Mesh(track(new THREE.BoxGeometry(1.5, 1.4, 9.2)), wallTrimMat);
-      strut.position.set(
+      extBatcher.addBox(
+        unitSlabGeo,
+        wallTrimMat,
+        1.5,
+        1.4,
+        9.2,
         altar.x + Math.sin(a) * midR,
         roofBaseY - 1.5,
         altar.z + Math.cos(a) * midR,
+        a,
+        -0.38,
+        0,
       );
-      strut.rotation.order = 'YXZ';
-      strut.rotation.y = a;
-      strut.rotation.x = -0.38;
-      towerGroup.add(strut);
     }
 
-    const batSegs = 40;
+    const batSegs = 32;
     const batAng = (Math.PI * 2) / batSegs;
     const batChord = 2 * roofR * Math.sin(batAng * 0.5) + 0.45;
     for (let i = 0; i < batSegs; i++) {
       const a = i * batAng;
       const bx = altar.x + Math.sin(a) * (roofR - 0.55);
       const bz = altar.z + Math.cos(a) * (roofR - 0.55);
-      addRotatedBox(towerGroup, batChord, 2.1, 1.1, bx, roofWalkY, bz, a, wallTrimMat, true, true, false);
+      extBatcher.addBox(unitSlabGeo, wallTrimMat, batChord, 2.1, 1.1, bx, roofWalkY + 1.05, bz, a);
+      pushRotatedBoxCollider(batChord, 2.1, 1.1, bx, roofWalkY, bz, a);
       if (i % 2 === 0) {
-        addRotatedBox(towerGroup, batChord * 0.55, 1.25, 1.15, bx, roofWalkY + 2.1, bz, a, wallBaseMat, false, false);
+        extBatcher.addBox(unitSlabGeo, wallBaseMat, batChord * 0.55, 1.25, 1.15, bx, roofWalkY + 2.725, bz, a);
       }
     }
 
     if (isDeer) {
-      // 8 Overarching Stag-Horn Monolith Arches around F7 Summit
       for (let h = 0; h < 8; h++) {
         const a = h * (Math.PI * 0.25);
         const hx = altar.x + Math.sin(a) * (roofR - 1.2);
         const hz = altar.z + Math.cos(a) * (roofR - 1.2);
-        const spire = new THREE.Mesh(track(new THREE.BoxGeometry(1.5, 12.5, 1.5)), materials.deerCedar);
-        spire.position.set(hx, roofWalkY + 5.8, hz);
-        spire.rotation.order = 'YXZ';
-        spire.rotation.y = a;
-        spire.rotation.x = -0.28;
-        towerGroup.add(spire);
-
-        const tip = new THREE.Mesh(track(new THREE.ConeGeometry(0.9, 3.0, 6)), materials.brass);
-        tip.position.set(
+        extBatcher.addBox(unitSlabGeo, materials.deerCedar, 1.5, 12.5, 1.5, hx, roofWalkY + 5.8, hz, a, -0.28, 0);
+        extBatcher.addBox(
+          unitConeGeo,
+          materials.brass,
+          0.9,
+          3.0,
+          0.9,
           altar.x + Math.sin(a) * (roofR - 3.6),
           roofWalkY + 12.8,
           altar.z + Math.cos(a) * (roofR - 3.6),
+          a,
+          -0.28,
+          0,
         );
-        tip.rotation.order = 'YXZ';
-        tip.rotation.y = a;
-        tip.rotation.x = -0.28;
-        towerGroup.add(tip);
       }
     } else {
-      // 16 Living Canopy Boughs & Foliage Crown around Tree Tower F7
       for (let i = 0; i < 16; i++) {
         const a = i * segAng;
-        const bough = new THREE.Mesh(track(new THREE.BoxGeometry(2.0, 10.8, 2.0)), materials.treeRedwood);
-        bough.position.set(
+        extBatcher.addBox(
+          unitSlabGeo,
+          materials.treeRedwood,
+          2.0,
+          10.8,
+          2.0,
           altar.x + Math.sin(a) * (roofR - 1.1),
           roofWalkY + 5.0,
           altar.z + Math.cos(a) * (roofR - 1.1),
+          a,
+          -0.35,
+          0,
         );
-        bough.rotation.order = 'YXZ';
-        bough.rotation.y = a;
-        bough.rotation.x = -0.35;
-        towerGroup.add(bough);
 
         dummyObj.position.set(
           altar.x + Math.sin(a) * (roofR - 2.6),
@@ -3291,7 +3419,6 @@ export function buildBossTowers(
         treeCanopyMatrices.push(dummyObj.matrix.clone());
       }
 
-      // Render all Ancient Redwood foliage clusters in a single InstancedMesh draw call
       if (treeCanopyMatrices.length > 0) {
         const canopyInst = new THREE.InstancedMesh(
           treeCanopyClusterGeo,
@@ -3302,9 +3429,13 @@ export function buildBossTowers(
           canopyInst.setMatrixAt(idx, treeCanopyMatrices[idx]);
         }
         canopyInst.instanceMatrix.needsUpdate = true;
+        canopyInst.castShadow = false;
+        canopyInst.receiveShadow = true;
+        canopyInst.computeBoundingSphere();
         towerGroup.add(canopyInst);
       }
     }
+    extBatcher.flush(towerGroup);
   }
 
   const applyTrapConfigToSlot = (
@@ -3317,17 +3448,21 @@ export function buildBossTowers(
     for (const h of hazards) slot.hazards.add(h);
 
     // Sync world-anchored sub-groups (falling boulder & gullet turret) with latest climb slot transform
-    slot.fallingObjGroup.position.set(slot.baseX, slot.baseTopY, slot.baseZ);
+    if (slot.fallingObjGroup) {
+      slot.fallingObjGroup.position.set(slot.baseX, slot.baseTopY, slot.baseZ);
+    }
     const perpX = Math.cos(slot.baseRotY);
     const perpZ = -Math.sin(slot.baseRotY);
     slot.gulletStartX = slot.baseX + perpX * 4.1;
     slot.gulletStartZ = slot.baseZ + perpZ * 4.1;
     slot.gulletDirX = -perpX;
     slot.gulletDirZ = -perpZ;
-    slot.gulletGroup.position.set(slot.gulletStartX, slot.baseTopY, slot.gulletStartZ);
-    slot.gulletNozzle.rotation.y = Math.atan2(slot.gulletDirX, slot.gulletDirZ);
-    if (slot.gulletGroup.children[0]) {
-      slot.gulletGroup.children[0].rotation.y = slot.baseRotY;
+    if (slot.gulletGroup && slot.gulletNozzle) {
+      slot.gulletGroup.position.set(slot.gulletStartX, slot.baseTopY, slot.gulletStartZ);
+      slot.gulletNozzle.rotation.y = Math.atan2(slot.gulletDirX, slot.gulletDirZ);
+      if (slot.gulletGroup.children[0]) {
+        slot.gulletGroup.children[0].rotation.y = slot.baseRotY;
+      }
     }
 
     // Reset platform spatial & physics state cleanly using unitSlabGeo scaling
@@ -3357,11 +3492,13 @@ export function buildBossTowers(
     slot.collider.minY = slot.baseTopY - slot.slabThickness;
     slot.collider.maxY = slot.baseTopY;
 
-    // Reset per-trap states
-    slot.bounceGroup.visible = motionMode === 'bouncing';
+    // Reset per-trap states (guarded for biome-specific optional rigs)
+    if (slot.bounceGroup && slot.bounceCap) {
+      slot.bounceGroup.visible = motionMode === 'bouncing';
+      slot.bounceCap.position.y = 0.16;
+    }
     slot.bounceCooldown = 0;
     slot.bounceRecoil = 0;
-    slot.bounceCap.position.y = 0.16;
 
     slot.fallState = 'idle';
     slot.fallTimer = 0;
@@ -3373,64 +3510,86 @@ export function buildBossTowers(
     slot.shrinkVanished = false;
     slot.shrinkGrace = 0;
 
-    slot.spikeGroup.visible = slot.hazards.has('spikes');
+    if (slot.spikeGroup) {
+      slot.spikeGroup.visible = slot.hazards.has('spikes');
+    }
     slot.spikeCycle = (slot.stepIndex * 0.75 + Math.random() * 1.4) % 3.8;
     slot.spikeHitCooldown = 0;
 
-    slot.bombGroup.visible = slot.hazards.has('bomb');
+    if (slot.bombGroup && slot.bombBody && slot.bombFuse && slot.bombBlast) {
+      slot.bombGroup.visible = slot.hazards.has('bomb');
+      slot.bombBody.visible = true;
+      slot.bombFuse.visible = true;
+      slot.bombBlast.visible = false;
+    }
     slot.bombState = 'ready';
     slot.bombTimer = 0;
-    slot.bombBody.visible = true;
-    slot.bombFuse.visible = true;
-    slot.bombBlast.visible = false;
 
     const hasPusher = slot.hazards.has('pusher');
-    slot.pusherGroup.visible = hasPusher;
+    if (slot.pusherGroup && slot.pusherCollider) {
+      slot.pusherGroup.visible = hasPusher;
+      if (!hasPusher) {
+        slot.pusherCollider.minY = -9999;
+        slot.pusherCollider.maxY = -9999;
+      } else {
+        slot.pusherCollider.minY = slot.baseTopY + 0.05;
+        slot.pusherCollider.maxY = slot.baseTopY + 1.05;
+      }
+    }
     slot.pusherPhase = Math.random() * Math.PI * 2;
     slot.pusherPrevOffset = 0;
     slot.pusherHitCooldown = 0;
-    if (!hasPusher) {
-      slot.pusherCollider.minY = -9999;
-      slot.pusherCollider.maxY = -9999;
-    } else {
-      slot.pusherCollider.minY = slot.baseTopY + 0.05;
-      slot.pusherCollider.maxY = slot.baseTopY + 1.05;
-    }
 
-    slot.fallingObjGroup.visible = slot.hazards.has('falling_object');
+    if (slot.fallingObjGroup) {
+      slot.fallingObjGroup.visible = slot.hazards.has('falling_object');
+    }
     slot.fallingObjCycle = (slot.stepIndex * 0.8 + Math.random() * 1.6) % 3.6;
     slot.fallingObjImpacted = false;
 
-    slot.gulletGroup.visible = slot.hazards.has('gullets');
+    if (slot.gulletGroup && slot.gulletBolt) {
+      slot.gulletGroup.visible = slot.hazards.has('gullets');
+      slot.gulletBolt.visible = false;
+    }
     slot.gulletCycle = (slot.stepIndex * 0.6 + Math.random() * 1.4) % 2.7;
     slot.gulletBoltActive = false;
-    slot.gulletBolt.visible = false;
 
-    slot.pendulumGroup.visible = slot.hazards.has('pendulum_blade');
+    if (slot.pendulumGroup) {
+      slot.pendulumGroup.visible = slot.hazards.has('pendulum_blade');
+    }
     slot.pendulumPhase = slot.stepIndex * 0.9 + Math.random() * Math.PI;
     slot.pendulumHitCooldown = 0;
 
-    slot.frostVentGroup.visible = slot.hazards.has('frost_vent');
+    if (slot.frostVentGroup && slot.frostPlume) {
+      slot.frostVentGroup.visible = slot.hazards.has('frost_vent');
+      slot.frostPlume.visible = false;
+    }
     slot.frostCycle = (slot.stepIndex * 0.7 + Math.random() * 1.5) % 3.6;
-    slot.frostPlume.visible = false;
     slot.frostHitCooldown = 0;
 
-    slot.sporeGroup.visible = slot.hazards.has('poison_spore');
+    if (slot.sporeGroup && slot.sporeCloud && slot.sporePod) {
+      slot.sporeGroup.visible = slot.hazards.has('poison_spore');
+      slot.sporeCloud.visible = false;
+      slot.sporePod.scale.setScalar(1);
+    }
     slot.sporeState = 'idle';
     slot.sporeTimer = 0;
-    slot.sporeCloud.visible = false;
-    slot.sporePod.scale.setScalar(1);
     slot.sporeHitCooldown = 0;
 
-    slot.snareGroup.visible = slot.hazards.has('thorny_snare');
+    if (slot.snareGroup) {
+      slot.snareGroup.visible = slot.hazards.has('thorny_snare');
+    }
     slot.snareCycle = (slot.stepIndex * 0.65 + Math.random() * 1.4) % 3.5;
     slot.snareHitCooldown = 0;
 
-    slot.sawGroup.visible = slot.hazards.has('saw_blade');
+    if (slot.sawGroup) {
+      slot.sawGroup.visible = slot.hazards.has('saw_blade');
+    }
     slot.sawPhase = slot.stepIndex * 0.75 + Math.random() * Math.PI;
     slot.sawHitCooldown = 0;
 
-    slot.laserGroup.visible = slot.hazards.has('laser_sweeper');
+    if (slot.laserGroup) {
+      slot.laserGroup.visible = slot.hazards.has('laser_sweeper');
+    }
     slot.laserAngle = slot.stepIndex * 0.8 + Math.random() * Math.PI;
     slot.laserHitCooldown = 0;
 
@@ -3464,24 +3623,26 @@ export function buildBossTowers(
     slot.motionMode = 'normal';
     slot.hazards.clear();
     slot.platformGroup.visible = false;
-    slot.bounceGroup.visible = false;
-    slot.spikeGroup.visible = false;
-    slot.bombGroup.visible = false;
-    slot.pusherGroup.visible = false;
-    slot.fallingObjGroup.visible = false;
-    slot.gulletGroup.visible = false;
-    slot.gulletBolt.visible = false;
+    if (slot.bounceGroup) slot.bounceGroup.visible = false;
+    if (slot.spikeGroup) slot.spikeGroup.visible = false;
+    if (slot.bombGroup) slot.bombGroup.visible = false;
+    if (slot.pusherGroup) slot.pusherGroup.visible = false;
+    if (slot.fallingObjGroup) slot.fallingObjGroup.visible = false;
+    if (slot.gulletGroup) slot.gulletGroup.visible = false;
+    if (slot.gulletBolt) slot.gulletBolt.visible = false;
     slot.gulletBoltActive = false;
-    slot.pendulumGroup.visible = false;
-    slot.frostVentGroup.visible = false;
-    slot.sporeGroup.visible = false;
-    slot.snareGroup.visible = false;
-    slot.sawGroup.visible = false;
-    slot.laserGroup.visible = false;
+    if (slot.pendulumGroup) slot.pendulumGroup.visible = false;
+    if (slot.frostVentGroup) slot.frostVentGroup.visible = false;
+    if (slot.sporeGroup) slot.sporeGroup.visible = false;
+    if (slot.snareGroup) slot.snareGroup.visible = false;
+    if (slot.sawGroup) slot.sawGroup.visible = false;
+    if (slot.laserGroup) slot.laserGroup.visible = false;
     slot.collider.minY = -9999;
     slot.collider.maxY = -9999;
-    slot.pusherCollider.minY = -9999;
-    slot.pusherCollider.maxY = -9999;
+    if (slot.pusherCollider) {
+      slot.pusherCollider.minY = -9999;
+      slot.pusherCollider.maxY = -9999;
+    }
   };
 
   const randomizeFloorTraps = (bossType: BossType, floor: number): void => {
@@ -3620,7 +3781,7 @@ export function buildBossTowers(
     if (s.motionMode === 'bouncing') {
       s.bounceCooldown = 0;
       s.bounceRecoil = 0;
-      s.bounceCap.position.y = 0.16;
+      if (s.bounceCap) s.bounceCap.position.y = 0.16;
     } else if (s.motionMode === 'falling_platform') {
       s.fallState = 'idle';
       s.fallTimer = 0;
@@ -3646,7 +3807,7 @@ export function buildBossTowers(
       s.collider.maxY = s.baseTopY;
     }
 
-    if (s.hazards.has('spikes')) {
+    if (s.hazards.has('spikes') && s.spikeRing && s.spikeMeshes) {
       s.spikeHitCooldown = 0;
       s.spikeCycle = (s.stepIndex * 0.55) % 1.5;
       s.spikeRing.material = trapIronMat;
@@ -3655,7 +3816,7 @@ export function buildBossTowers(
       }
     }
 
-    if (s.hazards.has('bomb')) {
+    if (s.hazards.has('bomb') && s.bombBody && s.bombFuse && s.bombBlast && s.bombRing) {
       s.bombState = 'ready';
       s.bombTimer = 0;
       s.bombBody.visible = true;
@@ -3666,7 +3827,7 @@ export function buildBossTowers(
       s.bombRing.material = trapWarnMat;
     }
 
-    if (s.hazards.has('pusher')) {
+    if (s.hazards.has('pusher') && s.pusherMesh && s.pusherCollider) {
       s.pusherHitCooldown = 0;
       s.pusherPhase = 0;
       s.pusherPrevOffset = 0;
@@ -3678,14 +3839,14 @@ export function buildBossTowers(
       s.pusherCollider.maxY = s.baseTopY + 1.08;
     }
 
-    if (s.hazards.has('falling_object')) {
+    if (s.hazards.has('falling_object') && s.fallingBoulder && s.fallingTargetRing) {
       s.fallingObjCycle = 0;
       s.fallingObjImpacted = false;
       s.fallingBoulder.position.y = 6.2;
       s.fallingTargetRing.material = trapIronMat;
     }
 
-    if (s.hazards.has('gullets')) {
+    if (s.hazards.has('gullets') && s.gulletBolt && s.gulletNozzle) {
       s.gulletCycle = 0;
       s.gulletBoltActive = false;
       s.gulletBoltDist = 0;
@@ -3693,19 +3854,19 @@ export function buildBossTowers(
       s.gulletNozzle.material = trapWarnMat;
     }
 
-    if (s.hazards.has('pendulum_blade')) {
+    if (s.hazards.has('pendulum_blade') && s.pendulumArm) {
       s.pendulumHitCooldown = 0;
       s.pendulumArm.rotation.z = 0;
     }
 
-    if (s.hazards.has('frost_vent')) {
+    if (s.hazards.has('frost_vent') && s.frostPlume && s.frostRing) {
       s.frostHitCooldown = 0;
       s.frostCycle = 0;
       s.frostPlume.visible = false;
       s.frostRing.material = trapShrinkMat;
     }
 
-    if (s.hazards.has('poison_spore')) {
+    if (s.hazards.has('poison_spore') && s.sporeCloud && s.sporePod && s.sporeRing) {
       s.sporeState = 'idle';
       s.sporeTimer = 0;
       s.sporeHitCooldown = 0;
@@ -3714,7 +3875,7 @@ export function buildBossTowers(
       s.sporeRing.material = trapBounceMat;
     }
 
-    if (s.hazards.has('thorny_snare')) {
+    if (s.hazards.has('thorny_snare') && s.snareRing && s.snareClaws) {
       s.snareHitCooldown = 0;
       s.snareCycle = 0;
       s.snareRing.material = trapBriarMat;
@@ -3723,7 +3884,7 @@ export function buildBossTowers(
       }
     }
 
-    if (s.hazards.has('saw_blade')) {
+    if (s.hazards.has('saw_blade') && s.sawDisc) {
       s.sawHitCooldown = 0;
       s.sawDisc.position.x = 0;
     }
@@ -3755,18 +3916,23 @@ export function buildBossTowers(
       knockZ: 0,
     };
 
-    // Determine the exact tower and floor (1..6) the player is currently on
+    // Determine exact tower & floor (1..6) player is inside, plus exterior proximity for doorway peeking
     let activeBossType: BossType | null = null;
     let activeFloor = 0;
+    let activeLocalFloorY = 0;
+    let peekBossType: BossType | null = null;
+    let peekFloor = 0;
+
     for (const altar of BOSS_ALTARS) {
-      const insideXZ = isTowerSquare(altar.id)
+      const baseY = getTowerBaseY(altar);
+      const roofY = getTowerRooftopY(altar);
+      const sq = isTowerSquare(altar.id);
+      const insideXZ = sq
         ? Math.abs(playerPos.x - altar.x) <= TOWER_SQUARE_HALF + 0.5 &&
           Math.abs(playerPos.z - altar.z) <= TOWER_SQUARE_HALF + 0.5
         : Math.hypot(playerPos.x - altar.x, playerPos.z - altar.z) <= TOWER_CIRCULAR_RADIUS + 0.5;
-      if (!insideXZ) continue;
-      const baseY = getTowerBaseY(altar);
-      const roofY = getTowerRooftopY(altar);
-      if (playerPos.y >= baseY - 1.5 && playerPos.y < roofY - 0.15) {
+
+      if (insideXZ && playerPos.y >= baseY - 1.5 && playerPos.y < roofY - 0.15) {
         const heightAboveBase = Math.max(0, playerPos.y - baseY);
         const floor = Math.min(
           TOWER_FLOORS - 1,
@@ -3777,8 +3943,45 @@ export function buildBossTowers(
         );
         activeBossType = altar.id;
         activeFloor = floor;
+        activeLocalFloorY = heightAboveBase - (floor - 1) * TOWER_FLOOR_HEIGHT;
+        break;
       }
-      break;
+
+      // If on rooftop hatch looking down, show F6
+      if (insideXZ && playerPos.y >= roofY - 0.15 && playerPos.y <= roofY + 8.0) {
+        peekBossType = altar.id;
+        peekFloor = 6;
+        break;
+      }
+
+      // If approaching ground-floor entrance gate from outside, show ONLY that tower's F1 so doorway isn't empty
+      if (playerPos.y < baseY + 14.0) {
+        const tierExtent = getTowerTierWallExtent(altar.id, 0);
+        const distXZ = sq
+          ? Math.max(Math.abs(playerPos.x - altar.x), Math.abs(playerPos.z - altar.z))
+          : Math.hypot(playerPos.x - altar.x, playerPos.z - altar.z);
+        if (distXZ <= tierExtent + 28.0) {
+          peekBossType = altar.id;
+          peekFloor = 1;
+        }
+      }
+    }
+
+    // Per-floor interior visibility culling (zero allocations)
+    const showLowerAdj = activeBossType !== null && activeFloor > 1 && activeLocalFloorY < 7.5;
+    const showUpperAdj = activeBossType !== null && activeFloor < 6 && activeLocalFloorY > TOWER_FLOOR_HEIGHT - 8.5;
+    for (const [key, grp] of floorInteriorGroups) {
+      let shouldShow = false;
+      if (activeBossType !== null) {
+        if (key === floorKey(activeBossType, activeFloor)) shouldShow = true;
+        else if (showLowerAdj && key === floorKey(activeBossType, activeFloor - 1)) shouldShow = true;
+        else if (showUpperAdj && key === floorKey(activeBossType, activeFloor + 1)) shouldShow = true;
+      } else if (peekBossType !== null && key === floorKey(peekBossType, peekFloor)) {
+        shouldShow = true;
+      }
+      if (grp.visible !== shouldShow) {
+        grp.visible = shouldShow;
+      }
     }
 
     // Animate unlocked Wind-Lifts on player's active floor (zero allocations)
@@ -3794,18 +3997,31 @@ export function buildBossTowers(
       }
     }
 
-    const pRad = 0.34;
-    for (let i = 0; i < trapPlatforms.length; i++) {
-      const s = trapPlatforms[i];
-      if (s.isHiddenSlot) continue;
-
-      // Traps only activate on the specific tower floor where the player is present
-      if (s.bossType !== activeBossType || s.floor !== activeFloor) {
-        if (!s.isDormant) {
-          deactivateTrapSlot(s);
+    // O(active floor) trap iteration — deactivate previous floor once on transition
+    const activeKey = activeBossType && activeFloor >= 1 ? floorKey(activeBossType, activeFloor) : '';
+    if (activeKey !== lastActiveTrapKey) {
+      if (lastActiveTrapKey) {
+        const prevSlots = slotsByFloor.get(lastActiveTrapKey);
+        if (prevSlots) {
+          for (let i = 0; i < prevSlots.length; i++) {
+            const ps = prevSlots[i];
+            if (!ps.isHiddenSlot && !ps.isDormant) {
+              deactivateTrapSlot(ps);
+            }
+          }
         }
-        continue;
       }
+      lastActiveTrapKey = activeKey;
+    }
+
+    if (!activeKey) return out;
+    const activeSlots = slotsByFloor.get(activeKey);
+    if (!activeSlots) return out;
+
+    const pRad = 0.34;
+    for (let i = 0; i < activeSlots.length; i++) {
+      const s = activeSlots[i];
+      if (s.isHiddenSlot) continue;
 
       const towerProfile = TOWER_DIFFICULTY_PROFILES[s.bossType];
       const floorStepDt = dt * towerProfile.speedMult * (1 + (s.floor - 1) * 0.05);
@@ -3865,7 +4081,6 @@ export function buildBossTowers(
             s.collider.maxY = s.platformGroup.position.y;
           }
           if (s.fallOffset >= 9.5) {
-            // Completely fallen -> start respawn timer
             s.platformGroup.visible = false;
             s.fallState = 'respawning';
             s.fallTimer = 2.0;
@@ -3910,7 +4125,7 @@ export function buildBossTowers(
       }
 
       // 5. Bouncing cap recoil
-      if (s.motionMode === 'bouncing') {
+      if (s.motionMode === 'bouncing' && s.bounceCap) {
         s.bounceCooldown = Math.max(0, s.bounceCooldown - dt);
         s.bounceRecoil = THREE.MathUtils.damp(s.bounceRecoil, 0, 14, dt);
         s.bounceCap.position.y = 0.16 + s.bounceRecoil * 0.22;
@@ -3974,7 +4189,7 @@ export function buildBossTowers(
       }
 
       // 6. Hazard: Spikes (Deer Tower)
-      if (s.hazards.has('spikes') && s.platformGroup.visible) {
+      if (s.hazards.has('spikes') && s.platformGroup.visible && s.spikeRing && s.spikeMeshes) {
         s.spikeHitCooldown = Math.max(0, s.spikeHitCooldown - dt);
         s.spikeCycle = (s.spikeCycle + floorStepDt) % 3.8;
         let spikeH = -0.32;
@@ -4010,7 +4225,7 @@ export function buildBossTowers(
       }
 
       // 7. Hazard: Bomb (Golem Tower)
-      if (s.hazards.has('bomb') && s.platformGroup.visible) {
+      if (s.hazards.has('bomb') && s.platformGroup.visible && s.bombBody && s.bombFuse && s.bombBlast && s.bombRing) {
         if (s.bombState === 'ready') {
           s.bombFuse.scale.setScalar(0.9 + Math.sin(elapsed * 6) * 0.15);
           if (
@@ -4067,48 +4282,50 @@ export function buildBossTowers(
       }
 
       // 8. Hazard: Pusher Obstacle (Golem Tower)
-      if (s.hazards.has('pusher') && s.platformGroup.visible) {
-        s.pusherHitCooldown = Math.max(0, s.pusherHitCooldown - dt);
-        s.pusherPhase += floorStepDt * 2.35;
-        const amp = Math.max(0.7, s.collider.halfW - 0.55);
-        const offset = Math.sin(s.pusherPhase) * amp;
-        const offsetVel = (offset - s.pusherPrevOffset) / Math.max(dt, 0.001);
-        s.pusherPrevOffset = offset;
+      if (s.pusherCollider) {
+        if (s.hazards.has('pusher') && s.platformGroup.visible && s.pusherMesh) {
+          s.pusherHitCooldown = Math.max(0, s.pusherHitCooldown - dt);
+          s.pusherPhase += floorStepDt * 2.35;
+          const amp = Math.max(0.7, s.collider.halfW - 0.55);
+          const offset = Math.sin(s.pusherPhase) * amp;
+          const offsetVel = (offset - s.pusherPrevOffset) / Math.max(dt, 0.001);
+          s.pusherPrevOffset = offset;
 
-        s.pusherMesh.position.x = offset;
-        const worldCos = Math.cos(s.collider.rotY);
-        const worldSin = Math.sin(s.collider.rotY);
-        const px = s.collider.cx + offset * worldCos;
-        const pz = s.collider.cz - offset * worldSin;
-        s.pusherCollider.cx = px;
-        s.pusherCollider.cz = pz;
-        s.pusherCollider.rotY = s.collider.rotY;
-        s.pusherCollider.minY = curTopY + 0.05;
-        s.pusherCollider.maxY = curTopY + 1.08;
+          s.pusherMesh.position.x = offset;
+          const worldCos = Math.cos(s.collider.rotY);
+          const worldSin = Math.sin(s.collider.rotY);
+          const px = s.collider.cx + offset * worldCos;
+          const pz = s.collider.cz - offset * worldSin;
+          s.pusherCollider.cx = px;
+          s.pusherCollider.cz = pz;
+          s.pusherCollider.rotY = s.collider.rotY;
+          s.pusherCollider.minY = curTopY + 0.05;
+          s.pusherCollider.maxY = curTopY + 1.08;
 
-        if (
-          !isDead &&
-          playerPos.y >= curTopY - 0.1 &&
-          playerPos.y <= curTopY + 1.35 &&
-          Math.abs(localX - offset) < 0.92 &&
-          Math.abs(localZ) < 0.88
-        ) {
-          const dirSign = offsetVel >= 0 ? 1 : -1;
-          out.pushX += worldCos * dirSign * 6.5 * dt;
-          out.pushZ += -worldSin * dirSign * 6.5 * dt;
-          if (s.pusherHitCooldown <= 0) {
-            s.pusherHitCooldown = 0.35;
-            out.knockX += worldCos * dirSign * 5.2;
-            out.knockZ += -worldSin * dirSign * 5.2;
+          if (
+            !isDead &&
+            playerPos.y >= curTopY - 0.1 &&
+            playerPos.y <= curTopY + 1.35 &&
+            Math.abs(localX - offset) < 0.92 &&
+            Math.abs(localZ) < 0.88
+          ) {
+            const dirSign = offsetVel >= 0 ? 1 : -1;
+            out.pushX += worldCos * dirSign * 6.5 * dt;
+            out.pushZ += -worldSin * dirSign * 6.5 * dt;
+            if (s.pusherHitCooldown <= 0) {
+              s.pusherHitCooldown = 0.35;
+              out.knockX += worldCos * dirSign * 5.2;
+              out.knockZ += -worldSin * dirSign * 5.2;
+            }
           }
+        } else {
+          s.pusherCollider.minY = -9999;
+          s.pusherCollider.maxY = -9999;
         }
-      } else {
-        s.pusherCollider.minY = -9999;
-        s.pusherCollider.maxY = -9999;
       }
 
       // 9. Hazard: Falling Object (Tree Tower)
-      if (s.hazards.has('falling_object')) {
+      if (s.hazards.has('falling_object') && s.fallingBoulder && s.fallingTargetRing) {
         s.fallingObjCycle = (s.fallingObjCycle + floorStepDt) % 3.6;
         if (s.fallingObjCycle < 1.55) {
           s.fallingBoulder.position.y = 6.2;
@@ -4145,7 +4362,7 @@ export function buildBossTowers(
       }
 
       // 10. Hazard: Gullets (Tree Tower)
-      if (s.hazards.has('gullets')) {
+      if (s.hazards.has('gullets') && s.gulletNozzle && s.gulletBolt) {
         s.gulletCycle = (s.gulletCycle + floorStepDt) % 2.7;
         if (s.gulletCycle < 0.55) {
           s.gulletNozzle.material = trapDangerMat;
@@ -4188,7 +4405,7 @@ export function buildBossTowers(
       }
 
       // 11. Hazard: Pendulum Blade (Deer Tower)
-      if (s.hazards.has('pendulum_blade') && s.platformGroup.visible) {
+      if (s.hazards.has('pendulum_blade') && s.platformGroup.visible && s.pendulumArm) {
         s.pendulumHitCooldown = Math.max(0, s.pendulumHitCooldown - dt);
         s.pendulumPhase += floorStepDt * 2.15;
         const swingAngle = Math.sin(s.pendulumPhase) * 0.92;
@@ -4215,7 +4432,7 @@ export function buildBossTowers(
       }
 
       // 12. Hazard: Frost Vent (Deer Tower)
-      if (s.hazards.has('frost_vent') && s.platformGroup.visible) {
+      if (s.hazards.has('frost_vent') && s.platformGroup.visible && s.frostCore && s.frostPlume && s.frostRing) {
         s.frostHitCooldown = Math.max(0, s.frostHitCooldown - dt);
         s.frostCycle = (s.frostCycle + floorStepDt) % 3.6;
         s.frostCore.rotation.y += dt * 3.0;
@@ -4251,7 +4468,7 @@ export function buildBossTowers(
       }
 
       // 13. Hazard: Poison Spore Pod (Tree Tower)
-      if (s.hazards.has('poison_spore') && s.platformGroup.visible) {
+      if (s.hazards.has('poison_spore') && s.platformGroup.visible && s.sporePod && s.sporeCloud && s.sporeRing) {
         s.sporeHitCooldown = Math.max(0, s.sporeHitCooldown - dt);
         if (s.sporeState === 'idle') {
           s.sporePod.scale.setScalar(1 + Math.sin(elapsed * 3.2) * 0.06);
@@ -4311,7 +4528,7 @@ export function buildBossTowers(
       }
 
       // 14. Hazard: Thorny Snare (Tree Tower)
-      if (s.hazards.has('thorny_snare') && s.platformGroup.visible) {
+      if (s.hazards.has('thorny_snare') && s.platformGroup.visible && s.snareRing && s.snareClaws) {
         s.snareHitCooldown = Math.max(0, s.snareHitCooldown - dt);
         s.snareCycle = (s.snareCycle + floorStepDt) % 3.5;
         const snapped = s.snareCycle >= 2.05;
@@ -4341,7 +4558,7 @@ export function buildBossTowers(
       }
 
       // 15. Hazard: Saw Blade Track (Golem Tower)
-      if (s.hazards.has('saw_blade') && s.platformGroup.visible) {
+      if (s.hazards.has('saw_blade') && s.platformGroup.visible && s.sawDisc) {
         s.sawHitCooldown = Math.max(0, s.sawHitCooldown - dt);
         s.sawPhase += floorStepDt * 2.5;
         const amp = Math.max(0.75, s.collider.halfW - 0.45);
@@ -4368,13 +4585,12 @@ export function buildBossTowers(
       }
 
       // 16. Hazard: Laser Sweeper Prism (Golem Tower)
-      if (s.hazards.has('laser_sweeper') && s.platformGroup.visible) {
+      if (s.hazards.has('laser_sweeper') && s.platformGroup.visible && s.laserBeam) {
         s.laserHitCooldown = Math.max(0, s.laserHitCooldown - dt);
         s.laserAngle += floorStepDt * 1.95;
         s.laserBeam.rotation.y = s.laserAngle;
         const beamCos = Math.cos(s.laserAngle);
         const beamSin = Math.sin(s.laserAngle);
-        // Line segment distance from player in local pad XZ to [-2.1, +2.1] beam axis
         const proj = localX * beamCos - localZ * beamSin;
         const perp = Math.abs(localX * beamSin + localZ * beamCos);
         if (
